@@ -1,10 +1,10 @@
-# 使用说明 · easy_investment_Agent_crewai（A股智能分析系统）
+# 使用说明 · kline（A股智能分析系统）
 
 已按仓库官方文档安装完毕（`uv sync`，182 个依赖包），并已迁移到 `D:\IdeaProjects`。
 
 ## 安装位置
 ```
-D:\IdeaProjects\easy_investment_Agent_crewai\stock_analysis_a_stock
+D:\IdeaProjects\kline\stock_analysis_a_stock
 ```
 
 仓库里有两个子项目，**装的是 A 股那个**（`stock_analysis_a_stock`，README 的主线）。
@@ -14,7 +14,7 @@ D:\IdeaProjects\easy_investment_Agent_crewai\stock_analysis_a_stock
 **不需要重装**。运行期数据目录也一并迁到了项目根内：
 
 ```
-D:\IdeaProjects\easy_investment_Agent_crewai\
+D:\IdeaProjects\kline\
 ├── .crewai-data\        # CrewAI 向量库
 ├── .appdata-local\      # CrewAI 认证 token
 ├── .uv-cache\           # uv 包缓存（重装依赖时可复用）
@@ -46,13 +46,13 @@ MAX_TOKENS=14000
 
 ### 方式一：跑启动器（推荐）
 ```powershell
-cd D:\IdeaProjects\easy_investment_Agent_crewai\stock_analysis_a_stock
+cd D:\IdeaProjects\kline\stock_analysis_a_stock
 .\run.bat
 ```
 
 ### 方式二：按官方文档手动跑
 ```powershell
-cd D:\IdeaProjects\easy_investment_Agent_crewai\stock_analysis_a_stock
+cd D:\IdeaProjects\kline\stock_analysis_a_stock
 .\.venv\Scripts\python.exe -X utf8 src\a_stock_analysis\main.py
 ```
 （手动跑时记得自己设 `NO_PROXY`，见下方「已知限制」）
@@ -97,10 +97,10 @@ inputs = {
 
 ## 维护命令
 ```powershell
-cd D:\IdeaProjects\easy_investment_Agent_crewai\stock_analysis_a_stock
+cd D:\IdeaProjects\kline\stock_analysis_a_stock
 
 # 重装/更新依赖（缓存已在项目内，无需重新下载）
-$env:UV_CACHE_DIR='D:\IdeaProjects\easy_investment_Agent_crewai\.uv-cache'
+$env:UV_CACHE_DIR='D:\IdeaProjects\kline\.uv-cache'
 uv sync
 
 # 升级单个包
@@ -108,4 +108,4 @@ uv add --upgrade akshare
 ```
 
 ## 卸载
-直接删除 `D:\IdeaProjects\easy_investment_Agent_crewai` 即可，它不写注册表、不装全局包。
+直接删除 `D:\IdeaProjects\kline` 即可，它不写注册表、不装全局包。

@@ -1,4 +1,4 @@
-# A股智能分析系统
+# kline（A股智能分析系统）
 
 基于AKShare和CrewAI的A股智能分析平台，通过多Agent协作提供专业的A股投资分析。
 
