@@ -1,0 +1,48 @@
+# 数据来源、口径与缺口
+
+## 不保证免费的行情持续可用
+
+免费接口是外部依赖，不是本项目提供 SLA 的行情授权。只能在真实部署或 Worker 本地实测后判断当前是否可用；邀请制、私人小圈子不等于取得转售或向他人分发上游数据的授权。接入前需核对来源条款，不能把 AKShare/公开网页接口可被 Python 抓取当作允许 Worker 代理分发的证明。服务只访问固定 HTTPS host，拒绝重定向、设置超时和响应上限；没有绕过验证码/封禁或服务器转发代理。
+
+候选数据源：`qt.gtimg.cn` 与 `proxy.finance.qq.com`（报价、日 K、分时，GBK 报价解码）、`push2ex.eastmoney.com`（涨停/炸板/跌停/昨日涨停池）、`push2.eastmoney.com`、F10 财务摘要（AI 事实快照）。公开接口有字段变化、超时、限流、地域性不可达风险。
+
+## 响应约定
+
+成功结构 `{data, meta:{source,asOf,fetchedAt,status:'ok'|'partial'|'unavailable',errors:[]}}`。HTTP 200 也可表示 `partial`；错误时通常 4xx/5xx 为保证错误路径约定。`asOf` 是来自业务数据的时间；取不到为 `null`，不能用 `fetchedAt` 替代。缺值返回 `null` 并写原因，0 只在来源确实给 0 时用。页面展示元信息及警告。
+
+| API（需登录 Cookie） | 数据 |
+|---|---|
+| `GET /api/market/overview` | 三大指数、两市成交额、涨停/炸板/跌停家数、连板/最高板/封板率/炸板率、共振、龙头、题材、可完整计算时的原赚钱/亏钱/周期/风险纪律分析 |
+| `GET /api/market/quotes?codes=` | 最多批量 A 股报价，报价时间、涨跌、OHLC、量额、换手/PE/PB、涨跌停、五档原始价格和手数 |
+| `GET /api/market/kline?code=&period=day|week|month&adjust=qfq|hfq|none&limit=` | 日/周/月 `bars`，区间 1..500；周/月由真实腾讯日 K 聚合（首开末收/区间极值/量额求和，换手率置 null，相对上一个同口径周期计算涨跌），`aggregation` 明示首末周期可能不完整 |
+| `GET /api/market/intraday?code=` | 实时分钟快照并回填 DO 采集；失败时可回退已采集快照并标 partial |
+| `GET /api/market/replay?code=&date=` | 只读 DO SQLite 已采集的分时，不补造。采集从实际订阅/查询成功后才开始 |
+| `GET /api/market/replay/dates?code=` | 该标的已采集交易日日期索引，最多 45 个，不触发生成、不表示当日完整 |
+| `GET /api/stats?days=`（别名 `/api/stats`） | 最近 1–15 个交易日统计，返回 `rows` 与 `notes`，含全部原统计列名的值和 null 说明 |
+| `GET /api/stats.csv?days=` | 服务端 CSV，UTF-8 BOM、中文表头、公式注入防护 |
+| `GET /api/auction?date=`（别名 `/api/auction`） | 可核验的 09:25 一字板及开盘涨幅；最新交易日另尝试当前 F10 精准概念的同题材候选 `candidateThemes`，带 `themeEvidence` 覆盖率/截断/限制；恒 `complete:false`，列出未计算字段和原因 |
+
+`/api/market/*` 与 `/api/stats*`、`/api/auction` 等由 Worker 鉴权；兼容 `/api/stats` 别名必须带有效会话，不会因为登录 Cookie 或 GET 可缓存就把会员数据缓存到共享层。返回头 `Cache-Control: private, no-store`。
+
+## 原功能映射与诚实缺口
+
+- **情绪周期看盘**：`shared/market.ts` 移植封板/炸板/连板/温度/原八阶段等纯函数，依赖缺失时分析为 null；`OverviewPage` 展示「情绪周期与龙头」的周期阶段/温度/说明、赚钱与亏钱效应分项、原规则风险纪律、赚钱效应对比、龙头与涨停行业题材，标注规则化、非个性化且不预测收益。龙头有带入 AI 分析的预填链接。原版 `data.analytics` 仍可直接从接口获得；界面只展示通过严格适配器且有来源的字段。缺陷：旧版全部装饰/动态走势并未逐项复刻，风险纪律只是原阈值规则，不是用户适配建议。
+- **基础统计**：涨跌停/连板/最高板/炸板率/成交额按原口径非 ST 去重；昨涨停/昨连板均值来自目标日昨日涨停池；`prevZbPerf`、历史日期 `upCount/downCount` 仅在可取得时返回，绝大部分为 null 并注明，非唯一历史源不可据此比较趋势。旧的 `x+X` 反包形态加权、跨历史全量初版没有完整迁移，`maxBoardText` 是当期最高连板而非旧版筛选反包。**不满足原版 20 列全部有数**。
+- **竞价筛选**：完成可核验事实层：非 ST、09:25 首封；对最新日通过报价、历史日通过不复权日 K 验证开盘涨幅（历史样本最多 30 只）。最新交易日还通过东财 F10 当前 `IS_PRECISE=1` 概念快照聚合“同概念至少 2 只一字”的 `candidateThemes`，界面显示候选卡片、覆盖率和是否截断。**概念是查询时快照、不是目标日当时历史成分**，不可据此声称历史“从未发酵”；原版 `breakoutThemes` 与两条正式策略仍标记未计算，辅助回溯见下一条。历史日不计算题材候选。保留原版噪声概念过滤。
+- **竞价辅助回溯（新增）**：最新日取前 6 个候选题材的当前 F10 成员，按当前成员计算过去 20 个交易日涨停池交集（原阈值单日涨停≥5或一字≥2），并给出 `provisionalThemes.fermentation`、`skippedThemes`。仅“完整20日且未达到阈值”的题材进入辅助候选：20cm 成员仅当同日开盘涨幅≥15% 才列 `strategy20cm`；主板的昨日涨停成员非今日一字且有同日有效报价才列 `strategyPositionBoard`。这些结果在 `provisionalThemes` 中，`basis=current-membership-retrospective`，**并非原版历史时点复现**，不把原 `breakoutThemes/strategy20cm/strategyPositionBoard` 从未计算列表移除，UI 单列为“当前成分回溯，非历史时点复现”。当前样本两候选题材均达到回溯发酵阈值，所以两条辅助策略结果为空；未取得实际非空候选的视觉样本。缺失成分/报价不补零，截断或缺失历史时不能判未发酵。
+- **CrewAI**：网页 `ai-worker-workflow` 是新的轻量流程不是 CrewAI；旧 Python CrewAI 入口/原项目未删。不能在 Worker 中直接运行 Python/CrewAI；部署侧见 RESEARCH.md，未验证真实付费模型调用。三阶段需要 JSON 研究事实，但只实现了有限报价/日 K/财务字段，市场新闻与逐笔缺失，提示明确未知。
+
+## 分钟、复权与日终
+
+- 分时原始 `cumVolume` 是累计手数，`cumAmount` 是累计元；前端展示均价 `avg = cumAmount / cumVolume / 100`（仅数量>0），分钟量由相邻累计差分，负值/缺口不清零，用 null 断点。首根累计量不能当作首分钟量。视图展示的“最新分钟量”是原始差分，不能当作官方逐笔。
+- 日 K `qfq`/`hfq` 是腾讯复权序列，`none` 不复权；复权涨跌只作区间参考，不能当历史真实成交价、盘口或现金股息金额。K 线均线是前端按返回收盘计算，不是财务均线。
+- 采集：`MarketFeed` DO 的 SQLite 存 kv 缓存、分时快照、采集订阅。页面成功获取分钟时 watch 该 code，alarm 仅在交易时可采集；非交易时排下一次。回放 `origin=stored`，历史缺失为空，不实时补数；日期索引不冒充完整交易日；界面有播放、暂停、步进、拖动与倍速。回放图只连接已保存采样点，不会补造缺失分钟成交轨迹；不能当成回测或完整逐笔。按 2026-12-18 实测，09:25 一字板/报价相关接口可从本机 workerd 访问；本地运行不等于 Cloudflare 全球边缘可达，部署前后需复测。
+- 页面按可见性中断轮询，报价/分时/K/统计刷新间隔可各自配置；失败后保留上次值并标 meta 状态。不保证逐笔实时、Level-2、港股或美股；北交所源覆盖不足时显式错误/缺失。
+
+## 官方参考
+
+- Cloudflare D1 limits: https://developers.cloudflare.com/d1/platform/limits/
+- Durable Objects pricing: https://developers.cloudflare.com/durable-objects/platform/pricing/
+- Workers limits: https://developers.cloudflare.com/workers/platform/limits/
+- Better Auth: https://www.better-auth.com/docs
+- 公开接口没有项目方 SLA；价格、配额以 Cloudflare 控制台与最新条款为准。

@@ -1,0 +1,11 @@
+# 仅本地预览：复制为 .dev.vars，填入长随机值。生产环境使用 wrangler secret put。
+# openssl rand -base64 48 可作为生成方式；每个用途使用独立密钥。
+APP_SECRET=CHANGE_ME_LOCAL_RANDOM_LONG_VALUE
+SETUP_TOKEN=replace_with_one_time_random_bootstrap_token
+APP_ORIGIN=http://127.0.0.1:8787
+# 可选：以下密钥只在配置了相应模型时启用；免费行情不包含 AI 配额。
+# MODEL_BASE_URL=https://your-provider.example/v1
+# MODEL_API_KEY=
+# MODEL_NAME=
+# MODEL_MAX_TOKENS=900
+# 可选 Python CrewAI 服务需另设 RESEARCH_BACKEND、CREW_SERVICE_URL、CREW_SERVICE_TOKEN。

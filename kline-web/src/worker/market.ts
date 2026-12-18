@@ -1,0 +1,1621 @@
+/**
+ * kline-web 行情模块 Worker 侧实现。
+ *
+ * - `marketRoutes`：挂载在 `/api/market` 下的 Hono 路由；鉴权由主入口负责。
+ * - `MarketFeed`：Durable Object（SQLite 存储），负责共享缓存、东财池批量取数
+ *   （隔离单次请求的子请求数量）、已采集分时快照与定时采集 alarm。
+ *
+ * 所有外部请求只能访问 `ALLOWED_HOSTS` 内的 HTTPS 源，禁用重定向，带超时与
+ * 响应大小上限；上游失败一律显式报错，不返回编造的兜底数据。
+ */
+import { Hono, type Context } from 'hono';
+import { DurableObject } from 'cloudflare:workers';
+import * as M from '../shared/market.ts';
+
+/* ------------------------------------------------------------------ */
+/* 公共类型与常量                                                       */
+/* ------------------------------------------------------------------ */
+
+export type MarketBindings = {
+  DB: D1Database;
+  MARKET: DurableObjectNamespace;
+  [key: string]: unknown;
+};
+
+type MarketContext = Context<{ Bindings: MarketBindings }>;
+
+export const marketRoutes = new Hono<{ Bindings: MarketBindings }>();
+
+const ALLOWED_HOSTS = new Set([
+  'qt.gtimg.cn',
+  'proxy.finance.qq.com',
+  'push2ex.eastmoney.com',
+  'push2.eastmoney.com',
+  'datacenter.eastmoney.com',
+]);
+
+const MAX_BODY_BYTES = 3 * 1024 * 1024;
+const DEFAULT_TIMEOUT_MS = 8000;
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36';
+const EM_HEADERS: Record<string, string> = { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/ztb/detail' };
+const TENCENT_HEADERS: Record<string, string> = { 'User-Agent': UA };
+
+const OVERVIEW_SOURCE = 'qt.gtimg.cn+proxy.finance.qq.com+push2ex.eastmoney.com';
+const STATS_SOURCE = 'proxy.finance.qq.com+push2ex.eastmoney.com+push2.eastmoney.com+qt.gtimg.cn';
+const AUCTION_SOURCE = 'proxy.finance.qq.com+push2ex.eastmoney.com+qt.gtimg.cn+datacenter.eastmoney.com';
+
+const POOL_LABEL_CN: Record<M.PoolKind, string> = { zt: '涨停池', zb: '炸板池', dt: '跌停池', prevZt: '昨日涨停池' };
+
+const INDEX_DEFS: Array<{ key: M.IndexKey; code: string; name: string; ref: M.SecurityRef }> = [
+  { key: 'sh', code: '000001.SH', name: '上证指数', ref: { code: '000001.SH', exchange: 'SH', symbol: 'sh000001', code6: '000001' } },
+  { key: 'sz', code: '399001.SZ', name: '深证成指', ref: { code: '399001.SZ', exchange: 'SZ', symbol: 'sz399001', code6: '399001' } },
+  { key: 'cyb', code: '399006.SZ', name: '创业板指', ref: { code: '399006.SZ', exchange: 'SZ', symbol: 'sz399006', code6: '399006' } },
+];
+
+class UpstreamError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'UpstreamError';
+  }
+}
+
+class BadRequestError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'BadRequestError';
+  }
+}
+
+function safeErrorText(err: unknown, fallback = '上游请求失败'): string {
+  return err instanceof UpstreamError ? err.message : fallback;
+}
+
+function uniqueErrors(list: readonly string[]): string[] {
+  return [...new Set(list.map((s) => s.trim()).filter(Boolean))];
+}
+
+async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
+  const results: R[] = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await fn(items[index], index);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(Math.max(1, limit), items.length) }, () => worker()));
+  return results;
+}
+
+/* ------------------------------------------------------------------ */
+/* 响应工具                                                             */
+/* ------------------------------------------------------------------ */
+
+function jsonResponse(status: number, data: unknown, meta: M.MarketMeta): Response {
+  return new Response(JSON.stringify({ data, meta }), {
+    status,
+    headers: { 'content-type': 'application/json; charset=utf-8' },
+  });
+}
+
+function okMeta(source: string, asOf: string | null, fetchedAt: string, errors: string[]): M.MarketMeta {
+  const cleaned = uniqueErrors(errors);
+  return { source, asOf, fetchedAt, status: cleaned.length ? 'partial' : 'ok', errors: cleaned };
+}
+
+function unavailableMeta(source: string, errors: string[], fetchedAt: string = M.nowIso()): M.MarketMeta {
+  return { source, asOf: null, fetchedAt, status: 'unavailable', errors: uniqueErrors(errors) };
+}
+
+function badRequest(message: string): Response {
+  return jsonResponse(400, null, unavailableMeta('input', [message]));
+}
+
+function failFromError(err: unknown, source: string): Response {
+  if (err instanceof BadRequestError) return badRequest(err.message);
+  if (err instanceof UpstreamError) return jsonResponse(502, null, unavailableMeta(source, [err.message]));
+  // 不把未知异常细节回传给客户端；日志里也不打印上游响应体或密钥。
+  console.error(JSON.stringify({ event: 'market_route_error', source, at: M.nowIso() }));
+  return jsonResponse(500, null, unavailableMeta(source, ['行情服务暂时不可用，请稍后重试']));
+}
+
+/* ------------------------------------------------------------------ */
+/* 带 allowlist、超时、大小上限的上游 fetch                              */
+/* ------------------------------------------------------------------ */
+
+type FetchOptions = { timeoutMs?: number; headers?: Record<string, string> };
+
+async function fetchBytes(url: URL, options: FetchOptions = {}): Promise<ArrayBuffer> {
+  if (url.protocol !== 'https:' || !ALLOWED_HOSTS.has(url.hostname)) {
+    throw new UpstreamError(`行情源不在允许列表内：${url.hostname}`);
+  }
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url.toString(), {
+      method: 'GET',
+      headers: options.headers ?? {},
+      redirect: 'manual',
+      signal: controller.signal,
+    });
+    if (res.status !== 200) {
+      try { await res.body?.cancel(); } catch { /* ignore */ }
+      throw new UpstreamError(`上游 ${url.hostname} 返回 HTTP ${res.status}`);
+    }
+    const declared = Number(res.headers.get('content-length') ?? '');
+    if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
+      try { await res.body?.cancel(); } catch { /* ignore */ }
+      throw new UpstreamError(`上游 ${url.hostname} 响应过大`);
+    }
+    const buf = await res.arrayBuffer();
+    if (buf.byteLength > MAX_BODY_BYTES) throw new UpstreamError(`上游 ${url.hostname} 响应过大`);
+    return buf;
+  } catch (err) {
+    if (err instanceof UpstreamError) throw err;
+    if (controller.signal.aborted) throw new UpstreamError(`上游 ${url.hostname} 请求超时（${Math.round(timeoutMs / 1000)}s）`);
+    throw new UpstreamError(`无法连接上游 ${url.hostname}`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchJson(url: URL, options: FetchOptions = {}): Promise<unknown> {
+  const buf = await fetchBytes(url, options);
+  try {
+    return JSON.parse(new TextDecoder().decode(buf)) as unknown;
+  } catch {
+    throw new UpstreamError(`上游 ${url.hostname} 返回的不是有效 JSON`);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* 上游数据抓取（只使用固定 URL 模板 + 已校验参数）                      */
+/* ------------------------------------------------------------------ */
+
+async function fetchTencentQuotes(refs: readonly M.SecurityRef[]): Promise<{ quotes: M.TencentQuote[]; errors: string[] }> {
+  const bySymbol = new Map<string, M.TencentQuote>();
+  const errors: string[] = [];
+  const failedSymbols = new Set<string>();
+  for (let i = 0; i < refs.length; i += 60) {
+    const chunk = refs.slice(i, i + 60);
+    const url = new URL(`https://qt.gtimg.cn/q=${chunk.map((r) => r.symbol).join(',')}`);
+    try {
+      const buf = await fetchBytes(url, { headers: TENCENT_HEADERS });
+      let text: string;
+      try {
+        text = M.decodeGbk(buf);
+      } catch {
+        errors.push('腾讯报价 GBK 解码失败');
+        for (const ref of chunk) failedSymbols.add(ref.symbol);
+        continue;
+      }
+      const parsed = M.parseTencentQuotes(text);
+      errors.push(...parsed.errors);
+      for (const quote of parsed.quotes) bySymbol.set(quote.symbol, quote);
+    } catch (err) {
+      errors.push(safeErrorText(err, '腾讯报价请求失败'));
+      for (const ref of chunk) failedSymbols.add(ref.symbol);
+    }
+  }
+  const quotes: M.TencentQuote[] = [];
+  for (const ref of refs) {
+    const quote = bySymbol.get(ref.symbol);
+    if (quote) quotes.push(quote);
+    else if (!failedSymbols.has(ref.symbol)) errors.push(`腾讯行情未返回 ${ref.code}`);
+  }
+  return { quotes, errors };
+}
+
+type KlineFetchResult = { bars: M.KlineBar[]; name: string | null; invalidRows: number };
+
+async function fetchTencentKline(ref: M.SecurityRef, count: number, adjust: M.KlineAdjust, interval: M.KlinePeriod = 'day'): Promise<KlineFetchResult> {
+  const safeCount = Math.max(1, Math.min(650, Math.floor(count)));
+  const adj = adjust === 'none' ? '' : adjust;
+  const key = adjust === 'qfq' ? `qfq${interval}` : adjust === 'hfq' ? `hfq${interval}` : interval;
+  const url = new URL(`https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?param=${ref.symbol},${interval},,,${safeCount},${adj}`);
+  const payload = await fetchJson(url, { headers: TENCENT_HEADERS });
+  // 周/月接口的复权键是 qfqweek/qfqmonth 等。只对已知的日线键重命名后再复用严格解析器。
+  let normalized = payload;
+  if (interval !== 'day' && M.isRecord(payload) && M.isRecord(payload.data) && M.isRecord(payload.data[ref.symbol])) {
+    const node = payload.data[ref.symbol] as Record<string, unknown>;
+    if (!Array.isArray(node[klineResponseKey(adjust)]) && Array.isArray(node[key])) {
+      normalized = { ...payload, data: { ...payload.data, [ref.symbol]: { ...node, [klineResponseKey(adjust)]: node[key] } } };
+    }
+  }
+  const parsed = M.parseTencentKlinePayload(normalized, ref.symbol, adjust);
+  if (parsed.error) throw new UpstreamError(parsed.error);
+  return { bars: parsed.bars, name: parsed.name, invalidRows: parsed.invalidRows };
+}
+
+function klineResponseKey(adjust: M.KlineAdjust): 'qfqday' | 'hfqday' | 'day' {
+  return adjust === 'qfq' ? 'qfqday' : adjust === 'hfq' ? 'hfqday' : 'day';
+}
+
+const POOL_PATH: Record<M.PoolKind, { path: string; sort: string; pagesize: string }> = {
+  zt: { path: 'getTopicZTPool', sort: 'fbt:asc', pagesize: '10000' },
+  zb: { path: 'getTopicZBPool', sort: 'fbt:asc', pagesize: '5000' },
+  dt: { path: 'getTopicDTPool', sort: 'fund:asc', pagesize: '10000' },
+  prevZt: { path: 'getYesterdayZTPool', sort: 'zs:desc', pagesize: '5000' },
+};
+
+async function fetchEastmoneyPool<K extends M.PoolKind>(kind: K, date8: string): Promise<M.PoolParseResult<K>> {
+  if (!/^\d{8}$/.test(date8) || !M.isoDateFromCompact(date8)) throw new UpstreamError('东财池请求日期无效');
+  const conf = POOL_PATH[kind];
+  const url = new URL(
+    `https://push2ex.eastmoney.com/${conf.path}?ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wz.ztzt&Pageindex=0&pagesize=${conf.pagesize}&sort=${conf.sort}&date=${date8}`,
+  );
+  const payload = await fetchJson(url, { headers: EM_HEADERS, timeoutMs: 10000 });
+  return M.parseEastmoneyPool(payload, kind);
+}
+
+async function fetchTencentMinuteSnapshot(ref: M.SecurityRef): Promise<M.IntradaySnapshot> {
+  const url = new URL(`https://proxy.finance.qq.com/ifzqgtimg/appstock/app/minute/query?code=${ref.symbol}`);
+  const payload = await fetchJson(url, { headers: TENCENT_HEADERS });
+  if (!M.isRecord(payload)) throw new UpstreamError('腾讯分时返回不是 JSON 对象');
+  const rc = M.toFiniteNumber(payload.code);
+  if (rc !== null && rc !== 0) throw new UpstreamError(`腾讯分时返回错误(code=${rc})`);
+  const data = M.isRecord(payload.data) ? payload.data : null;
+  const rawNode = data ? data[ref.symbol] : undefined;
+  const node = M.isRecord(rawNode) ? rawNode : null;
+  if (!node) throw new UpstreamError(`腾讯分时未返回 ${ref.code} 数据`);
+  const inner = M.isRecord(node.data) ? node.data : null;
+  const rawPoints = inner && Array.isArray(inner.data) ? inner.data : null;
+  const dateRaw = inner && typeof inner.date === 'string' ? inner.date.trim() : '';
+  const date = M.isoDateFromCompact(dateRaw);
+  if (!rawPoints || !date) throw new UpstreamError(`腾讯分时未返回 ${ref.code} 的有效日期或分时明细`);
+
+  let name = ref.code;
+  let prevClose: number | null = null;
+  if (M.isRecord(node.qt)) {
+    const qt = node.qt[ref.symbol];
+    if (Array.isArray(qt)) {
+      if (typeof qt[1] === 'string' && qt[1].trim()) name = qt[1].trim();
+      const pc = M.toFiniteNumber(qt[4]);
+      if (pc !== null && pc > 0) prevClose = pc;
+    }
+  }
+
+  const points: M.IntradayPoint[] = [];
+  const seen = new Set<string>();
+  for (const line of rawPoints) {
+    if (typeof line !== 'string') continue;
+    const parts = line.trim().split(/\s+/);
+    if (parts.length < 4) continue;
+    const rawTime = parts[0];
+    if (!/^\d{4}$/.test(rawTime)) continue;
+    const hh = Number(rawTime.slice(0, 2));
+    const mm = Number(rawTime.slice(2, 4));
+    if (hh > 23 || mm > 59) continue;
+    const time = `${rawTime.slice(0, 2)}:${rawTime.slice(2, 4)}`;
+    if (seen.has(time)) continue;
+    const price = M.toFiniteNumber(parts[1]);
+    const cumVolume = M.toFiniteNumber(parts[2]);
+    const cumAmount = M.toFiniteNumber(parts[3]);
+    if (price === null || price <= 0 || cumVolume === null || cumVolume < 0 || cumAmount === null || cumAmount < 0) continue;
+    seen.add(time);
+    points.push({
+      time,
+      price,
+      cumVolume,
+      cumAmount,
+      pct: prevClose !== null ? M.roundTo(((price - prevClose) / prevClose) * 100, 2) : null,
+    });
+  }
+  points.sort((a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0));
+  if (points.length === 0) throw new UpstreamError(`腾讯分时未返回 ${ref.code} 的有效分时点`);
+  return { code: ref.code, name, date, prevClose, points, collectedAt: M.nowIso() };
+}
+
+const F10_THEME_URL = 'https://datacenter.eastmoney.com/securities/api/data/v1/get';
+/**
+ * 当前时间的 F10“精准概念”快照，不是带生效日期的历史成分库。只用于最新交易日聚合，
+ * 并报告覆盖率/截断；不能据此声称某人气题材在过去 20 日“从未发酵”。
+ */
+async function fetchCoreThemeSnapshot(stocks: readonly M.AuctionStock[]): Promise<{ map: Record<string, string[]>; coveredStocks: number; pagesFetched: number; truncated: boolean }> {
+  const codes = [...new Set(stocks.map((s) => s.code.split('.')[0]!).filter((x) => /^\d{6}$/.test(x)))];
+  if (codes.length === 0) return { map: {}, coveredStocks: 0, pagesFetched: 0, truncated: false };
+  const map: Record<string, string[]> = {};
+  let pages = 1, fetched = 0;
+  for (let page = 1; page <= 6; page++) {
+    const url = new URL(F10_THEME_URL);
+    url.search = new URLSearchParams({
+      reportName: 'RPT_F10_CORETHEME_BOARDTYPE',
+      columns: 'SECURITY_CODE,SECURITY_NAME_ABBR,BOARD_NAME,IS_PRECISE',
+      filter: `(SECURITY_CODE in (${codes.map((c) => `"${c}"`).join(',')}))(IS_PRECISE="1")`,
+      pageNumber: String(page), pageSize: '500',
+    }).toString();
+    const payload = await fetchJson(url, { headers: EM_HEADERS, timeoutMs: 10000 });
+    if (!M.isRecord(payload) || payload.success === false) throw new UpstreamError('东财 F10 主题接口返回失败');
+    const result = M.isRecord(payload.result) ? payload.result : null;
+    const rows = result && Array.isArray(result.data) ? result.data : [];
+    if (page === 1) pages = Math.max(1, Math.trunc(M.toFiniteNumber(result?.pages) ?? 1));
+    fetched = page;
+    for (const row of rows) {
+      if (!M.isRecord(row)) continue;
+      const code = typeof row.SECURITY_CODE === 'string' ? row.SECURITY_CODE.trim() : '';
+      const name = typeof row.BOARD_NAME === 'string' ? row.BOARD_NAME.trim() : '';
+      if (!/^\d{6}$/.test(code) || !name || M.AUCTION_NOISE_BOARDS.has(name)) continue;
+      const bucket = map[code] ?? [];
+      if (!bucket.includes(name)) bucket.push(name);
+      map[code] = bucket;
+    }
+    if (rows.length === 0 || page >= pages) break;
+  }
+  return { map, coveredStocks: Object.keys(map).length, pagesFetched: fetched, truncated: pages > fetched };
+}
+
+async function fetchThemeMembers(name: string): Promise<{ items: Array<{ code6: string; name: string }>; complete: boolean }> {
+  const items: Array<{ code6: string; name: string }> = []; const seen = new Set<string>(); let pages = 1, fetched = 0;
+  for (let page = 1; page <= 6; page++) {
+    const url = new URL(F10_THEME_URL);
+    url.search = new URLSearchParams({ reportName: 'RPT_F10_CORETHEME_BOARDTYPE', columns: 'SECURITY_CODE,SECURITY_NAME_ABBR,BOARD_NAME,IS_PRECISE', filter: `(BOARD_NAME="${name.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}")(IS_PRECISE="1")`, pageNumber: String(page), pageSize: '500' }).toString();
+    const payload = await fetchJson(url, { headers: EM_HEADERS, timeoutMs: 10000 });
+    if (!M.isRecord(payload) || payload.success === false) throw new UpstreamError('东财 F10 题材成分接口返回失败');
+    const result = M.isRecord(payload.result) ? payload.result : null; const rows = result && Array.isArray(result.data) ? result.data : [];
+    if (page === 1) pages = Math.max(1, Math.trunc(M.toFiniteNumber(result?.pages) ?? 1)); fetched = page;
+    for (const row of rows) { if (!M.isRecord(row)) continue; const code6 = typeof row.SECURITY_CODE === 'string' ? row.SECURITY_CODE.trim() : ''; const stockName = typeof row.SECURITY_NAME_ABBR === 'string' ? row.SECURITY_NAME_ABBR.trim().replace(/[\u0000-\u001f<>{}\[\]]/g, '').slice(0, 40) : ''; if (/^\d{6}$/.test(code6) && stockName && !seen.has(code6)) { seen.add(code6); items.push({ code6, name: stockName }); } }
+    if (rows.length === 0 || page >= pages) break;
+  }
+  return { items, complete: fetched >= pages };
+}
+
+/** 最新日辅助策略：用当前 F10 成分回溯历史涨停池；不是历史点时效复现，不更改原 notComputed。 */
+async function buildProvisionalThemes(env: MarketBindings, date: string, calendar: readonly string[], zt: readonly M.ZtPoolStock[] | null, candidates: readonly M.AuctionThemeCandidate[], yizi: readonly M.AuctionStock[], errors: string[]): Promise<NonNullable<M.AuctionData['provisionalThemes']>> {
+  const result: NonNullable<M.AuctionData['provisionalThemes']> = { basis: 'current-membership-retrospective', evaluatedThemeNames: [], skippedThemes: [], fermentation: [], strategy20cm: [], strategyPositionBoard: [], notes: ['最新日辅助观察：成分来自当前 F10 精准概念快照，不是历史成分；发酵为当前成分回溯，不构成原版完整复现或买卖建议。'] };
+  const selected = candidates.slice(0, 6);
+  if (selected.length < candidates.length) result.skippedThemes.push({ name: `其余 ${candidates.length - selected.length} 个题材`, reason: '为限制上游调用仅检查前 6 个候选' });
+  if (selected.length === 0) return result;
+  const idx = calendar.indexOf(date), pastDates = calendar.slice(Math.max(0, idx - 20), idx), missing = pastDates.length < 20 ? ['交易日历不足 20 日'] : [];
+  const fetched = await mapLimit(selected, 3, async (t) => { try { return await fetchThemeMembers(t.name); } catch (err) { errors.push(safeErrorText(err, `F10 成分读取 ${t.name} 失败`)); return null; } });
+  const valid: Array<{ name: string; items: Array<{ code6: string; name: string }> }> = [];
+  selected.forEach((t, i) => { const m = fetched[i]; if (!m || !m.complete || m.items.length === 0) result.skippedThemes.push({ name: t.name, reason: !m ? '当前成分未取得' : !m.complete ? '成分分页被截断' : '当前成分为空' }); else valid.push({ name: t.name, items: m.items }); });
+  if (valid.length === 0) return result;
+  const pastMap = await fetchPoolsViaStore(env, pastDates.map((d) => ({ kind: 'zt' as const, date: d.replace(/-/g, '') })));
+  const history: Array<{ date: string; ztCodes: string[]; yiziCodes: string[] }> = [];
+  for (const d of pastDates) { const arr = poolItems<'zt'>(pastMap, 'zt', d.replace(/-/g, ''), errors); if (arr === null) missing.push(d); else history.push({ date: d, ztCodes: arr.map((x) => x.code), yiziCodes: arr.filter((x) => M.isAuctionYiziTime(x.firstSealTime)).map((x) => x.code) }); }
+  const eligible: typeof valid = [];
+  for (const t of valid) { const f = M.evaluateThemeHistory(t.items.map((x) => x.code6), history, missing, 5, 2); result.fermentation.push({ name: t.name, result: f }); if (f.fermented === true) result.skippedThemes.push({ name: t.name, reason: '当前成分回溯近 20 日达到发酵阈值' }); else if (f.fermented === null) result.skippedThemes.push({ name: t.name, reason: `历史涨停池缺失 ${f.missingDates.length} 日，无法判定未发酵` }); else eligible.push(t); }
+  result.evaluatedThemeNames = eligible.map((t) => t.name); if (eligible.length === 0) return result;
+  const yizi6 = new Set(yizi.map((x) => x.code.split('.')[0]!)), ztMap = new Map((zt ?? []).map((x) => [x.code.split('.')[0]!, x]));
+  const pMap = new Map<string, { name: string; themes: string[]; prev: M.PrevZtPoolStock | null }>();
+  for (const t of eligible) for (const m of t.items) { if (yizi6.has(m.code6) || M.isStName(m.name)) continue; const tw = /^(300|301|688)/.test(m.code6) || /^(000|001|002|003|600|601|603|605)/.test(m.code6); if (!tw) continue; const key = m.code6; const existing = pMap.get(key); if (existing) { if (!existing.themes.includes(t.name)) existing.themes.push(t.name); } else pMap.set(key, { name: m.name, themes: [t.name], prev: null }); }
+  const pm = await fetchPoolsViaStore(env, [{ kind: 'prevZt', date: date.replace(/-/g, '') }]); const pe: string[] = []; const prev = poolItems<'prevZt'>(pm, 'prevZt', date.replace(/-/g, ''), pe) ?? [];
+  const prevBy6 = new Map(prev.map((x) => [x.code.split('.')[0]!, x]));
+  const refs: M.SecurityRef[] = []; for (const k of pMap.keys()) { const p = M.parseSecurityCode(k); if (p.ok) refs.push(p.value); }
+  let quotes: M.TencentQuote[] = []; if (refs.length) { try { const q = await fetchTencentQuotes(refs); quotes = q.quotes; errors.push(...q.errors); } catch (err) { errors.push(safeErrorText(err, '腾讯报价请求失败，辅助策略候选无法核验开盘涨幅')); } }
+  const qBy6 = new Map(quotes.map((q) => [q.code.split('.')[0]!, q])); let missingQuotes = 0;
+  for (const [code6, m] of pMap) {
+    const q = qBy6.get(code6); const openPct = q && q.time && M.chinaDateOfIso(q.time) === date ? M.computeOpenPct(q.open, q.prevClose) : null; if (!q || openPct === null || openPct === undefined) { missingQuotes++; continue; }
+    const name = ztMap.get(code6)?.name ?? m.name;
+    if (/^(300|301|688)/.test(code6)) { if (openPct >= 15) result.strategy20cm.push({ code: q.code, name, themes: m.themes, openPct, pct: q.pct, price: q.price, turnover: q.turnover, amountYi: q.amountYi }); }
+    const prevItem = prevBy6.get(code6); if (prevItem && /^(000|001|002|003|600|601|603|605)/.test(code6)) result.strategyPositionBoard.push({ code: q.code, name, themes: m.themes, prevBoards: prevItem.prevBoards, prevSealTime: prevItem.prevSealTime, openPct, pct: q.pct, price: q.price, turnover: q.turnover, amountYi: q.amountYi });
+  }
+  result.strategy20cm.sort((a, b) => (b.openPct ?? -1) - (a.openPct ?? -1) || (a.code < b.code ? -1 : 1)); if (missingQuotes) result.notes.push(`${missingQuotes} 个候选缺少同日有效报价/开盘价，已排除，不补 0。`); if (pe.length) result.notes.push(...pe.slice(0, 2)); return result;
+}
+type Breadth = { upCount: number; downCount: number };
+
+function isBreadth(value: unknown): value is Breadth {
+  return M.isRecord(value) && typeof value.upCount === 'number' && Number.isFinite(value.upCount) &&
+    typeof value.downCount === 'number' && Number.isFinite(value.downCount);
+}
+
+/** 东财 ulist：上证 + 深证成指贡献的上涨/下跌家数（仅代表最新交易日）。 */
+async function fetchBreadth(): Promise<Breadth> {
+  const url = new URL('https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&secids=1.000001,0.399001&fields=f104,f105');
+  const payload = await fetchJson(url, { headers: EM_HEADERS, timeoutMs: 8000 });
+  if (!M.isRecord(payload) || !M.isRecord(payload.data) || !Array.isArray(payload.data.diff)) {
+    throw new UpstreamError('东财涨跌家数响应结构无效');
+  }
+  const diff = payload.data.diff;
+  if (diff.length < 2) throw new UpstreamError('东财涨跌家数返回不完整');
+  let upCount = 0;
+  let downCount = 0;
+  for (const item of diff) {
+    if (!M.isRecord(item)) throw new UpstreamError('东财涨跌家数记录无效');
+    const up = M.toFiniteNumber(item.f104);
+    const down = M.toFiniteNumber(item.f105);
+    if (up === null || down === null || up < 0 || down < 0) throw new UpstreamError('东财涨跌家数字段缺失');
+    upCount += up;
+    downCount += down;
+  }
+  return { upCount, downCount };
+}
+
+/* ------------------------------------------------------------------ */
+/* Durable Object 共享缓存与分时采集                                     */
+/* ------------------------------------------------------------------ */
+
+type PoolBatchEntry = {
+  key: string;
+  ok: boolean;
+  items?: unknown[];
+  warnings?: string[];
+  error?: string;
+  fetchedAt?: string;
+};
+
+type StoredPoolCache = { items: unknown[]; warnings: string[]; fetchedAt: string };
+
+function isIntradaySnapshot(value: unknown): value is M.IntradaySnapshot {
+  return M.isRecord(value) &&
+    typeof value.code === 'string' &&
+    typeof value.name === 'string' &&
+    typeof value.date === 'string' &&
+    M.isValidDateOnly(value.date) &&
+    Array.isArray(value.points) &&
+    typeof value.collectedAt === 'string';
+}
+
+const SHANGHAI_DAY_MS = 24 * 3600 * 1000;
+
+function shanghaiClock(nowMs: number): { day: number; minutes: number; startOfDayUtcMs: number } {
+  const shifted = new Date(nowMs + M.SHANGHAI_OFFSET_MS);
+  return {
+    day: shifted.getUTCDay(),
+    minutes: shifted.getUTCHours() * 60 + shifted.getUTCMinutes(),
+    startOfDayUtcMs: Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate()) - M.SHANGHAI_OFFSET_MS,
+  };
+}
+
+/** A 股连续竞价时段（周一至周五 09:30–11:30、13:00–15:00，北京时间）。 */
+function isTradingSession(nowMs: number = Date.now()): boolean {
+  const { day, minutes } = shanghaiClock(nowMs);
+  if (day === 0 || day === 6) return false;
+  return (minutes >= 9 * 60 + 30 && minutes < 11 * 60 + 30) || (minutes >= 13 * 60 && minutes < 15 * 60);
+}
+
+/** 下一次采集的整分钟时刻；非交易时段指向下一个交易时段起点。 */
+function nextCollectionAt(nowMs: number): number {
+  const { day, minutes, startOfDayUtcMs } = shanghaiClock(nowMs);
+  if (day >= 1 && day <= 5) {
+    if (minutes < 9 * 60 + 30) return startOfDayUtcMs + (9 * 60 + 30) * 60000;
+    if (minutes >= 9 * 60 + 30 && minutes < 11 * 60 + 30) {
+      const base = Math.floor(nowMs / 60000) * 60000;
+      return Math.min(base + 60000, startOfDayUtcMs + (11 * 60 + 30) * 60000);
+    }
+    if (minutes >= 11 * 60 + 30 && minutes < 13 * 60) return startOfDayUtcMs + 13 * 60 * 60000;
+    if (minutes >= 13 * 60 && minutes < 15 * 60) {
+      const base = Math.floor(nowMs / 60000) * 60000;
+      return Math.min(base + 60000, startOfDayUtcMs + 15 * 60 * 60000);
+    }
+  }
+  let addDays = 1;
+  let nextDay = (day + 1) % 7;
+  while (nextDay === 0 || nextDay === 6) {
+    addDays++;
+    nextDay = (nextDay + 1) % 7;
+  }
+  return startOfDayUtcMs + addDays * SHANGHAI_DAY_MS + (9 * 60 + 30) * 60000;
+}
+
+/**
+ * Durable Object：SQLite 持久化共享缓存 + 分时快照 + 采集订阅。
+ * 通过内部 URL（`https://market-feed.internal/...`）的 fetch 接口被路由调用。
+ */
+export class MarketFeed extends DurableObject<MarketBindings> {
+  constructor(ctx: DurableObjectState, env: MarketBindings) {
+    super(ctx, env);
+    ctx.blockConcurrencyWhile(async () => {
+      this.initSchema();
+    });
+  }
+
+  private initSchema(): void {
+    const sql = this.ctx.storage.sql;
+    sql.exec('CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL, expires_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)');
+    sql.exec('CREATE TABLE IF NOT EXISTS intraday_snapshots (code TEXT NOT NULL, trade_date TEXT NOT NULL, collected_at TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY (code, trade_date))');
+    sql.exec('CREATE TABLE IF NOT EXISTS intraday_subscriptions (code TEXT PRIMARY KEY, updated_at INTEGER NOT NULL)');
+    sql.exec('CREATE INDEX IF NOT EXISTS idx_intraday_code_date ON intraday_snapshots(code, trade_date DESC)');
+  }
+
+  private json(data: unknown, status: number = 200): Response {
+    return new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json; charset=utf-8' } });
+  }
+
+  private kvGet(key: string): unknown {
+    const rows = this.ctx.storage.sql.exec('SELECT value, expires_at FROM kv WHERE key = ?', key).toArray();
+    const row = rows[0];
+    if (!row) return null;
+    const expiresAt = Number(row.expires_at);
+    if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+      this.ctx.storage.sql.exec('DELETE FROM kv WHERE key = ?', key);
+      return null;
+    }
+    try {
+      return JSON.parse(String(row.value)) as unknown;
+    } catch {
+      return null;
+    }
+  }
+
+  private kvPut(key: string, value: unknown, ttlSeconds: number): boolean {
+    let serialized: string | undefined;
+    try {
+      serialized = JSON.stringify(value);
+    } catch {
+      return false;
+    }
+    if (typeof serialized !== 'string' || serialized.length > 1_500_000) return false;
+    const ttl = Math.max(1, Math.min(7 * 24 * 3600, Math.floor(ttlSeconds)));
+    const now = Date.now();
+    this.ctx.storage.sql.exec(
+      'INSERT INTO kv (key, value, expires_at, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at, updated_at = excluded.updated_at',
+      key, serialized, now + ttl * 1000, now,
+    );
+    return true;
+  }
+
+  private saveSnapshot(snapshot: M.IntradaySnapshot): void {
+    this.ctx.storage.sql.exec(
+      'INSERT INTO intraday_snapshots (code, trade_date, collected_at, payload) VALUES (?, ?, ?, ?) ON CONFLICT(code, trade_date) DO UPDATE SET collected_at = excluded.collected_at, payload = excluded.payload',
+      snapshot.code, snapshot.date, snapshot.collectedAt, JSON.stringify(snapshot),
+    );
+    const cutoff = M.chinaToday(Date.now() - 45 * SHANGHAI_DAY_MS);
+    this.ctx.storage.sql.exec('DELETE FROM intraday_snapshots WHERE trade_date < ?', cutoff);
+  }
+
+  private getSnapshot(code: string, date: string | null): M.IntradaySnapshot | null {
+    const rows = date
+      ? this.ctx.storage.sql.exec('SELECT payload FROM intraday_snapshots WHERE code = ? AND trade_date = ?', code, date).toArray()
+      : this.ctx.storage.sql.exec('SELECT payload FROM intraday_snapshots WHERE code = ? ORDER BY trade_date DESC LIMIT 1', code).toArray();
+    const row = rows[0];
+    if (!row) return null;
+    try {
+      const parsed = JSON.parse(String(row.payload)) as unknown;
+      return isIntradaySnapshot(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private listSubscriptions(): string[] {
+    const rows = this.ctx.storage.sql.exec('SELECT code FROM intraday_subscriptions ORDER BY updated_at DESC LIMIT 40').toArray();
+    return rows.map((r) => String(r.code));
+  }
+
+  private async ensureAlarm(): Promise<void> {
+    if (this.listSubscriptions().length === 0) return;
+    const current = await this.ctx.storage.getAlarm();
+    const next = nextCollectionAt(Date.now());
+    if (current === null || current > next) await this.ctx.storage.setAlarm(next);
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    try {
+      const url = new URL(request.url);
+      const path = url.pathname;
+
+      if (request.method === 'GET' && path === '/kv') {
+        const key = url.searchParams.get('key');
+        if (!key) return this.json({ error: 'missing key' }, 400);
+        const value = this.kvGet(key);
+        if (value === null || value === undefined) return this.json({ hit: false }, 404);
+        return this.json({ hit: true, value });
+      }
+      if (request.method === 'PUT' && path === '/kv') {
+        const key = url.searchParams.get('key');
+        if (!key) return this.json({ error: 'missing key' }, 400);
+        let body: unknown;
+        try { body = await request.json(); } catch { return this.json({ error: 'invalid json' }, 400); }
+        if (!M.isRecord(body) || body.value === undefined) return this.json({ error: 'missing value' }, 400);
+        const ttl = typeof body.ttlSeconds === 'number' && Number.isFinite(body.ttlSeconds) ? body.ttlSeconds : 60;
+        const stored = this.kvPut(key, body.value, ttl);
+        return this.json({ ok: stored }, stored ? 200 : 422);
+      }
+      if (request.method === 'POST' && path === '/kv/batch-get') {
+        let body: unknown;
+        try { body = await request.json(); } catch { return this.json({ error: 'invalid json' }, 400); }
+        if (!M.isRecord(body) || !Array.isArray(body.keys) || body.keys.length > 80) return this.json({ error: 'keys 必须为不超过 80 项的数组' }, 400);
+        const values: Record<string, unknown> = {};
+        for (const rawKey of body.keys) {
+          if (typeof rawKey !== 'string' || !rawKey) continue;
+          values[rawKey] = this.kvGet(rawKey);
+        }
+        return this.json({ values });
+      }
+      if (request.method === 'POST' && path === '/pools/batch') return await this.handlePoolsBatch(request);
+
+      if (request.method === 'POST' && path === '/intraday/snapshot/put') {
+        let body: unknown;
+        try { body = await request.json(); } catch { return this.json({ error: 'invalid json' }, 400); }
+        if (!M.isRecord(body) || !isIntradaySnapshot(body.snapshot)) return this.json({ error: 'invalid snapshot' }, 400);
+        this.saveSnapshot(body.snapshot);
+        return this.json({ ok: true });
+      }
+      if (request.method === 'GET' && path === '/intraday/snapshot/get') {
+        const code = url.searchParams.get('code');
+        if (!code) return this.json({ error: 'missing code' }, 400);
+        const rawDate = url.searchParams.get('date');
+        const date = rawDate && rawDate.trim() !== '' ? rawDate.trim() : null;
+        if (date && !M.isValidDateOnly(date)) return this.json({ error: 'invalid date' }, 400);
+        const snapshot = this.getSnapshot(code, date);
+        if (!snapshot) return this.json({ hit: false }, 404);
+        return this.json({ hit: true, snapshot });
+      }
+      if (request.method === 'GET' && path === '/intraday/snapshot/dates') {
+        const code = url.searchParams.get('code');
+        if (!code) return this.json({ error: 'missing code' }, 400);
+        const rows = this.ctx.storage.sql.exec('SELECT trade_date FROM intraday_snapshots WHERE code = ? ORDER BY trade_date DESC LIMIT 45', code).toArray();
+        return this.json({ dates: rows.map((row) => String(row.trade_date)) });
+      }
+      if (request.method === 'POST' && path === '/intraday/watch') {
+        let body: unknown;
+        try { body = await request.json(); } catch { return this.json({ error: 'invalid json' }, 400); }
+        if (!M.isRecord(body) || !Array.isArray(body.codes)) return this.json({ error: 'codes 必须为数组' }, 400);
+        const now = Date.now();
+        for (const rawCode of body.codes) {
+          const parsed = M.parseSecurityCode(rawCode);
+          if (!parsed.ok) continue;
+          this.ctx.storage.sql.exec(
+            'INSERT INTO intraday_subscriptions (code, updated_at) VALUES (?, ?) ON CONFLICT(code) DO UPDATE SET updated_at = excluded.updated_at',
+            parsed.value.code, now,
+          );
+        }
+        this.ctx.storage.sql.exec('DELETE FROM intraday_subscriptions WHERE code NOT IN (SELECT code FROM intraday_subscriptions ORDER BY updated_at DESC LIMIT 40)');
+        await this.ensureAlarm();
+        return this.json({ ok: true, watching: this.listSubscriptions().length });
+      }
+      return this.json({ error: 'not_found' }, 404);
+    } catch {
+      return this.json({ error: 'internal_error' }, 500);
+    }
+  }
+
+  private async handlePoolsBatch(request: Request): Promise<Response> {
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      return this.json({ error: 'invalid json' }, 400);
+    }
+    if (!M.isRecord(body) || !Array.isArray(body.requests)) return this.json({ error: 'requests 必须为数组' }, 400);
+    const rawRequests = body.requests;
+    if (rawRequests.length === 0 || rawRequests.length > 24) return this.json({ error: 'requests 必须为 1–24 项' }, 400);
+    const results: PoolBatchEntry[] = new Array(rawRequests.length);
+    let cursor = 0;
+    const lane = async () => {
+      while (cursor < rawRequests.length) {
+        const index = cursor++;
+        results[index] = await this.handleOnePoolRequest(rawRequests[index]);
+      }
+    };
+    await Promise.all([lane(), lane(), lane(), lane()]);
+    return this.json({ results });
+  }
+
+  private async handleOnePoolRequest(raw: unknown): Promise<PoolBatchEntry> {
+    if (!M.isRecord(raw) || typeof raw.kind !== 'string' || typeof raw.date !== 'string') {
+      return { key: 'invalid', ok: false, error: '无效的池请求' };
+    }
+    const kind = raw.kind as M.PoolKind;
+    const date8 = raw.date;
+    if (!(kind in POOL_PATH) || !/^\d{8}$/.test(date8) || !M.isoDateFromCompact(date8)) {
+      return { key: 'invalid', ok: false, error: '无效的池请求' };
+    }
+    const key = `${kind}:${date8}`;
+    const cacheKey = `pool:v1:${key}`;
+    const hit = this.kvGet(cacheKey);
+    if (M.isRecord(hit) && Array.isArray(hit.items)) {
+      const stored = hit as unknown as StoredPoolCache;
+      return {
+        key,
+        ok: true,
+        items: stored.items,
+        warnings: Array.isArray(stored.warnings) ? stored.warnings : [],
+        fetchedAt: typeof stored.fetchedAt === 'string' ? stored.fetchedAt : M.nowIso(),
+      };
+    }
+    try {
+      const parsed = await fetchEastmoneyPool(kind, date8);
+      const cleaned = M.cleanPool(parsed.items as Array<{ code: string; name: string }>);
+      const warnings = parsed.error ? [parsed.error] : [];
+      if (parsed.items.length === 0 && parsed.error) return { key, ok: false, error: parsed.error };
+      const fetchedAt = M.nowIso();
+      const ttl = date8 < M.chinaToday().replace(/-/g, '') ? 12 * 3600 : 30;
+      this.kvPut(cacheKey, { items: cleaned, warnings, fetchedAt } satisfies StoredPoolCache, ttl);
+      return { key, ok: true, items: cleaned, warnings, fetchedAt };
+    } catch (err) {
+      return { key, ok: false, error: safeErrorText(err, '东财池抓取失败') };
+    }
+  }
+
+  /**
+   * 采集 alarm：只在交易时段抓取当前订阅代码的分时并存入 SQLite；
+   * 非交易时段只把 alarm 排到下一个交易时段，不抓取也不伪造数据。
+   */
+  async alarm(): Promise<void> {
+    const now = Date.now();
+    const subs = this.listSubscriptions();
+    if (subs.length === 0) {
+      await this.ctx.storage.deleteAlarm();
+      return;
+    }
+    if (isTradingSession(now)) {
+      for (let i = 0; i < subs.length; i += 4) {
+        const chunk = subs.slice(i, i + 4);
+        await Promise.all(chunk.map(async (code) => {
+          try {
+            const parsed = M.parseSecurityCode(code);
+            if (!parsed.ok) return;
+            const snapshot = await fetchTencentMinuteSnapshot(parsed.value);
+            this.saveSnapshot(snapshot);
+          } catch {
+            // 单只失败不影响其它代码；下个采集周期重试，不写入假数据。
+          }
+        }));
+      }
+    }
+    if (this.listSubscriptions().length > 0) await this.ctx.storage.setAlarm(nextCollectionAt(Date.now()));
+    else await this.ctx.storage.deleteAlarm();
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* 路由 → DO 的内部调用工具                                             */
+/* ------------------------------------------------------------------ */
+
+function getStub(env: MarketBindings): DurableObjectStub | null {
+  try {
+    const ns = env.MARKET;
+    if (!ns) return null;
+    return ns.get(ns.idFromName('market-feed-global'));
+  } catch {
+    return null;
+  }
+}
+
+const INTERNAL_BASE = 'https://market-feed.internal';
+
+async function kvGetJson<T>(env: MarketBindings, key: string): Promise<T | null> {
+  const stub = getStub(env);
+  if (!stub) return null;
+  try {
+    const res = await stub.fetch(`${INTERNAL_BASE}/kv?key=${encodeURIComponent(key)}`);
+    if (!res.ok) return null;
+    const body = (await res.json()) as { value?: T } | null;
+    return body && body.value !== undefined ? body.value : null;
+  } catch {
+    return null;
+  }
+}
+
+async function kvPutJson(env: MarketBindings, key: string, value: unknown, ttlSeconds: number): Promise<void> {
+  const stub = getStub(env);
+  if (!stub) return;
+  try {
+    await stub.fetch(`${INTERNAL_BASE}/kv?key=${encodeURIComponent(key)}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ value, ttlSeconds }),
+    });
+  } catch {
+    // 共享缓存不可用时降级为实时抓取；不影响本次数据真实性。
+  }
+}
+
+async function kvBatchGet<T>(env: MarketBindings, keys: readonly string[]): Promise<Record<string, T | null>> {
+  const out: Record<string, T | null> = {};
+  if (keys.length === 0) return out;
+  const stub = getStub(env);
+  if (!stub) return out;
+  for (let i = 0; i < keys.length; i += 80) {
+    const chunk = keys.slice(i, i + 80);
+    try {
+      const res = await stub.fetch(`${INTERNAL_BASE}/kv/batch-get`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ keys: chunk }),
+      });
+      if (!res.ok) continue;
+      const body = (await res.json()) as { values?: Record<string, T | null> } | null;
+      if (body && body.values) Object.assign(out, body.values);
+    } catch {
+      // ignore: 调用方把缺失值当作 null 并给出说明
+    }
+  }
+  return out;
+}
+
+/** 读取/写入完整响应缓存；只缓存 `status === 'ok'` 的结果，避免固化部分失败。 */
+async function withCache<T>(env: MarketBindings, key: string, ttlSeconds: number, loader: () => Promise<M.MarketEnvelope<T>>): Promise<M.MarketEnvelope<T>> {
+  const hit = await kvGetJson<M.MarketEnvelope<T>>(env, key);
+  if (hit && M.isRecord(hit) && M.isRecord(hit.meta) && hit.data !== null) return hit;
+  const fresh = await loader();
+  if (fresh.meta.status === 'ok' && fresh.data !== null) await kvPutJson(env, key, fresh, ttlSeconds);
+  return fresh;
+}
+
+async function fetchPoolsViaStore(
+  env: MarketBindings,
+  requests: ReadonlyArray<{ kind: M.PoolKind; date: string }>,
+): Promise<Map<string, PoolBatchEntry>> {
+  const map = new Map<string, PoolBatchEntry>();
+  if (requests.length === 0) return map;
+  const stub = getStub(env);
+  if (!stub) {
+    // 没有 DO 绑定时的直连降级（本地单测/极端情况）。
+    for (const req of requests) {
+      const key = `${req.kind}:${req.date}`;
+      try {
+        const parsed = await fetchEastmoneyPool(req.kind, req.date);
+        const cleaned = M.cleanPool(parsed.items as Array<{ code: string; name: string }>);
+        if (parsed.items.length === 0 && parsed.error) map.set(key, { key, ok: false, error: parsed.error });
+        else map.set(key, { key, ok: true, items: cleaned, warnings: parsed.error ? [parsed.error] : [], fetchedAt: M.nowIso() });
+      } catch (err) {
+        map.set(key, { key, ok: false, error: safeErrorText(err, '东财池抓取失败') });
+      }
+    }
+    return map;
+  }
+  for (let i = 0; i < requests.length; i += 10) {
+    const chunk = requests.slice(i, i + 10);
+    try {
+      const res = await stub.fetch(`${INTERNAL_BASE}/pools/batch`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ requests: chunk.map((r) => ({ kind: r.kind, date: r.date })) }),
+      });
+      if (!res.ok) throw new Error(`bad status ${res.status}`);
+      const body = (await res.json()) as { results?: PoolBatchEntry[] } | null;
+      if (!body || !Array.isArray(body.results)) throw new Error('bad body');
+      for (const entry of body.results) {
+        if (entry && typeof entry.key === 'string') map.set(entry.key, entry);
+      }
+    } catch {
+      for (const req of chunk) {
+        const key = `${req.kind}:${req.date}`;
+        map.set(key, { key, ok: false, error: '共享池缓存服务暂不可用' });
+      }
+    }
+  }
+  return map;
+}
+
+function poolItems<K extends M.PoolKind>(
+  map: Map<string, PoolBatchEntry>,
+  kind: K,
+  date8: string,
+  errors: string[],
+): M.PoolItemMap[K][] | null {
+  const key = `${kind}:${date8}`;
+  const entry = map.get(key);
+  const label = POOL_LABEL_CN[kind];
+  if (!entry) {
+    errors.push(`${label} ${date8} 未取到结果`);
+    return null;
+  }
+  if (!entry.ok) {
+    errors.push(`${label} ${date8} 获取失败：${entry.error ?? '上游不可用'}`);
+    return null;
+  }
+  if (Array.isArray(entry.warnings)) {
+    for (const warning of entry.warnings) errors.push(`${label} ${date8}：${warning}`);
+  }
+  if (!Array.isArray(entry.items)) {
+    errors.push(`${label} ${date8} 响应缺少 items`);
+    return null;
+  }
+  return entry.items as M.PoolItemMap[K][];
+}
+
+/* ------------------------------------------------------------------ */
+/* 分时快照 DO 接口                                                     */
+/* ------------------------------------------------------------------ */
+
+async function snapshotGet(env: MarketBindings, code: string, date?: string): Promise<M.IntradaySnapshot | null> {
+  const stub = getStub(env);
+  if (!stub) return null;
+  try {
+    const query = date
+      ? `code=${encodeURIComponent(code)}&date=${encodeURIComponent(date)}`
+      : `code=${encodeURIComponent(code)}`;
+    const res = await stub.fetch(`${INTERNAL_BASE}/intraday/snapshot/get?${query}`);
+    if (!res.ok) return null;
+    const body = (await res.json()) as { hit?: boolean; snapshot?: unknown } | null;
+    return body && body.hit === true && isIntradaySnapshot(body.snapshot) ? body.snapshot : null;
+  } catch {
+    return null;
+  }
+}
+
+async function snapshotPut(env: MarketBindings, snapshot: M.IntradaySnapshot): Promise<void> {
+  const stub = getStub(env);
+  if (!stub) return;
+  try {
+    await stub.fetch(`${INTERNAL_BASE}/intraday/snapshot/put`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ snapshot }),
+    });
+  } catch {
+    // 快照存储失败不影响本次实时结果；下次采集/查询会重试。
+  }
+}
+
+async function snapshotDates(env: MarketBindings, code: string): Promise<string[] | null> {
+  const stub = getStub(env);
+  if (!stub) return null;
+  try {
+    const res = await stub.fetch(`${INTERNAL_BASE}/intraday/snapshot/dates?code=${encodeURIComponent(code)}`);
+    if (!res.ok) return null;
+    const body = (await res.json()) as { dates?: unknown };
+    if (!Array.isArray(body.dates)) return null;
+    return body.dates.filter((value): value is string => typeof value === 'string' && M.isValidDateOnly(value)).slice(0, 45);
+  } catch {
+    return null;
+  }
+}
+
+async function snapshotWatch(env: MarketBindings, code: string): Promise<void> {
+  const stub = getStub(env);
+  if (!stub) return;
+  try {
+    await stub.fetch(`${INTERNAL_BASE}/intraday/watch`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ codes: [code] }),
+    });
+  } catch {
+    // 订阅失败不影响本次返回。
+  }
+}
+
+function intradayAsOf(snapshot: M.IntradaySnapshot): string | null {
+  const last = snapshot.points.length ? snapshot.points[snapshot.points.length - 1] : null;
+  if (!last || typeof last.time !== 'string' || !/^\d{2}:\d{2}$/.test(last.time)) return null;
+  return M.isoAt(snapshot.date, `${last.time}:00`);
+}
+
+/* ------------------------------------------------------------------ */
+/* /quotes                                                              */
+/* ------------------------------------------------------------------ */
+
+marketRoutes.get('/quotes', async (c) => {
+  const source = 'qt.gtimg.cn';
+  try {
+    const parsed = M.parseSecurityCodes(c.req.query('codes') ?? null, { max: 100 });
+    if (parsed.items.length === 0) return badRequest(parsed.errors[0] ?? 'codes 参数无效');
+    const refs = parsed.items;
+    const cacheKey = `quotes:v1:${refs.map((r) => r.symbol).sort().join(',')}`;
+    const envelope = await withCache<M.QuotesData>(c.env, cacheKey, 5, async (): Promise<M.MarketEnvelope<M.QuotesData>> => {
+      const fetchedAt = M.nowIso();
+      const result = await fetchTencentQuotes(refs);
+      const errors = [...parsed.errors, ...result.errors];
+      if (result.quotes.length === 0) {
+        return {
+          data: null,
+          meta: unavailableMeta(source, errors.length ? errors : ['腾讯行情未返回任何请求的证券'], fetchedAt),
+        };
+      }
+      const times = result.quotes.map((q) => q.time).filter((t): t is string => t !== null).sort();
+      const asOf = times.length ? times[times.length - 1] : null;
+      const data: M.QuotesData = { quotes: result.quotes, requested: refs.length, returned: result.quotes.length };
+      return { data, meta: okMeta(source, asOf, fetchedAt, errors) };
+    });
+    if (envelope.data === null) return jsonResponse(502, null, envelope.meta);
+    return jsonResponse(200, envelope.data, envelope.meta);
+  } catch (err) {
+    return failFromError(err, source);
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* /kline                                                               */
+/* ------------------------------------------------------------------ */
+
+marketRoutes.get('/kline', async (c) => {
+  const source = 'proxy.finance.qq.com';
+  try {
+    const parsedCode = M.parseSecurityCode(c.req.query('code') ?? '');
+    if (!parsedCode.ok) return badRequest(parsedCode.error);
+    const ref = parsedCode.value;
+
+    const period = (c.req.query('period') ?? 'day').trim().toLowerCase();
+    if (period !== 'day' && period !== 'week' && period !== 'month') return badRequest('period 仅支持 day、week、month');
+    const adjustRaw = (c.req.query('adjust') ?? 'qfq').trim().toLowerCase();
+    let adjust: M.KlineAdjust;
+    if (adjustRaw === 'qfq' || adjustRaw === 'hfq' || adjustRaw === 'none') adjust = adjustRaw;
+    else if (adjustRaw === '' || adjustRaw === 'bfq') adjust = 'none';
+    else return badRequest('adjust 仅支持 qfq、hfq、none');
+
+    const limitRaw = c.req.query('limit');
+    let limit = 120;
+    if (limitRaw !== undefined && limitRaw.trim() !== '') {
+      if (!/^\d+$/.test(limitRaw.trim())) return badRequest('limit 需为 1–500 的整数');
+      limit = Number(limitRaw.trim());
+      if (!Number.isFinite(limit) || limit < 1 || limit > 500) return badRequest('limit 需为 1–500 的整数');
+    }
+
+    const cacheKey = `kline:v2:${ref.symbol}:${adjust}:${limit}:${period}`;
+    const envelope = await withCache<M.KlineData>(c.env, cacheKey, 60, async (): Promise<M.MarketEnvelope<M.KlineData>> => {
+      const fetchedAt = M.nowIso();
+      // 周/月统一从已验证日线聚合。不能假定上游已处理除权日、边界或不完整当前周期；
+      // 不复权时按区间高/低/开/收聚合，成交量按手求和，成交额按万元求和，换手率不累加。
+      const fetched = await fetchTencentKline(ref, period === 'day' ? limit + 1 : Math.min(500, limit * (period === 'week' ? 6 : 23) + 24), adjust);
+      if (fetched.bars.length === 0) {
+        return { data: null, meta: unavailableMeta(source, [`腾讯K线未返回 ${ref.code} 的有效日K数据`], fetchedAt) };
+      }
+      const errors: string[] = [];
+      if (fetched.invalidRows > 0) errors.push(`腾讯K线跳过 ${fetched.invalidRows} 条无效记录`);
+      const bars = (period === 'day' ? fetched.bars : M.aggregateKlineBars(fetched.bars, period)).slice(-limit);
+      const lastDate = period === 'day' ? bars[bars.length - 1]?.date : fetched.bars[fetched.bars.length - 1]?.date;
+      const data: M.KlineData = { code: ref.code, name: fetched.name, period, adjust, bars, ...(period === 'day' ? {} : { aggregation: { sourceInterval: 'day' as const, leadingPeriodMayBeIncomplete: true, method: '日 K 聚合：首开、末收、区间高低；成交量/额求和；换手率不累加；首末周期可能不完整' } }) };
+      return { data, meta: okMeta(source, M.dailyAsOf(lastDate ?? M.chinaToday()), fetchedAt, errors) };
+    });
+    if (envelope.data === null) return jsonResponse(502, null, envelope.meta);
+    return jsonResponse(200, envelope.data, envelope.meta);
+  } catch (err) {
+    return failFromError(err, source);
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* /overview                                                            */
+/* ------------------------------------------------------------------ */
+
+marketRoutes.get('/overview', async (c) => {
+  const source = OVERVIEW_SOURCE;
+  try {
+    const cacheKey = 'overview:v1';
+    const envelope = await withCache<M.OverviewData>(c.env, cacheKey, 15, async (): Promise<M.MarketEnvelope<M.OverviewData>> => {
+      const fetchedAt = M.nowIso();
+      const errors: string[] = [];
+      const [quoteSettled, klineSettled] = await Promise.allSettled([
+        fetchTencentQuotes(INDEX_DEFS.map((d) => d.ref)),
+        fetchTencentKline(INDEX_DEFS[0].ref, 3, 'none'),
+      ]);
+
+      let quotes: M.TencentQuote[] = [];
+      if (quoteSettled.status === 'fulfilled') {
+        quotes = quoteSettled.value.quotes;
+        errors.push(...quoteSettled.value.errors);
+      } else {
+        errors.push(safeErrorText(quoteSettled.reason, '腾讯指数报价请求失败'));
+      }
+
+      let tradeDate: string | null = null;
+      if (klineSettled.status === 'fulfilled' && klineSettled.value.bars.length > 0) {
+        const bars = klineSettled.value.bars;
+        tradeDate = bars[bars.length - 1].date;
+        if (klineSettled.value.invalidRows > 0) errors.push(`腾讯指数K线跳过 ${klineSettled.value.invalidRows} 条无效记录`);
+      } else {
+        errors.push(klineSettled.status === 'rejected' ? safeErrorText(klineSettled.reason, '腾讯指数K线请求失败') : '腾讯指数K线未返回有效交易日');
+      }
+      if (!tradeDate) {
+        const dates = quotes
+          .map((q) => (q.time ? M.chinaDateOfIso(q.time) : null))
+          .filter((d): d is string => d !== null)
+          .sort();
+        if (dates.length > 0) {
+          tradeDate = dates[dates.length - 1];
+          errors.push('交易日历K线不可用，tradeDate 按指数报价的北京时间日期推断');
+        }
+      }
+      if (!tradeDate) {
+        return { data: null, meta: unavailableMeta(source, [...errors, '无法确定最近交易日'], fetchedAt) };
+      }
+
+      const quoteBySymbol = new Map(quotes.map((q) => [q.symbol, q]));
+      const indices = {} as Record<M.IndexKey, M.OverviewIndex>;
+      for (const def of INDEX_DEFS) {
+        const q = quoteBySymbol.get(def.ref.symbol);
+        indices[def.key] = {
+          key: def.key,
+          code: def.code,
+          name: q?.name || def.name,
+          price: q?.price ?? null,
+          prevClose: q?.prevClose ?? null,
+          open: q?.open ?? null,
+          high: q?.high ?? null,
+          low: q?.low ?? null,
+          change: q?.change ?? null,
+          pct: q?.pct ?? null,
+          amountWan: q?.amountWan ?? null,
+          time: q?.time ?? null,
+        };
+        if (!q) errors.push(`腾讯指数报价缺失：${def.name}（${def.ref.symbol}）`);
+      }
+
+      const shAmount = indices.sh.amountWan;
+      const szAmount = indices.sz.amountWan;
+      const totalAmountWan = shAmount !== null && szAmount !== null ? shAmount + szAmount : null;
+      const totalAmountYi = totalAmountWan === null ? null : M.roundTo(totalAmountWan / 1e4, 2);
+      const totalAmountTrillion = totalAmountWan === null ? null : M.roundTo(totalAmountWan / 1e8, 2);
+
+      const pcts = [indices.sh.pct, indices.sz.pct, indices.cyb.pct] as Array<number | null>;
+      let resonance: M.Resonance;
+      if (pcts.some((p) => p === null)) resonance = { label: '数据不足', tone: 'flat' };
+      else if (pcts.every((p) => (p as number) > 0.15)) resonance = { label: '共振向上', tone: 'up' };
+      else if (pcts.every((p) => (p as number) < -0.15)) resonance = { label: '共振向下', tone: 'down' };
+      else resonance = { label: '分化震荡', tone: 'flat' };
+
+      const date8 = tradeDate.replace(/-/g, '');
+      const poolMap = await fetchPoolsViaStore(c.env, [
+        { kind: 'zt', date: date8 },
+        { kind: 'zb', date: date8 },
+        { kind: 'dt', date: date8 },
+      ]);
+      const zt = poolItems<'zt'>(poolMap, 'zt', date8, errors);
+      const zb = poolItems<'zb'>(poolMap, 'zb', date8, errors);
+      const dt = poolItems<'dt'>(poolMap, 'dt', date8, errors);
+
+      if (quotes.length === 0 && zt === null && zb === null && dt === null) {
+        return { data: null, meta: unavailableMeta(source, [...errors, '腾讯指数与东财涨跌停池均不可用'], fetchedAt) };
+      }
+
+      const metrics = M.buildOverviewMetrics({ zt, zb, dt });
+      const avgPct = pcts.every((p) => p !== null) ? ((pcts[0] as number) + (pcts[1] as number) + (pcts[2] as number)) / 3 : null;
+      const analytics = M.buildOverviewAnalytics(metrics, avgPct);
+      const idxTimes = Object.values(indices).map((i) => i.time).filter((t): t is string => t !== null).sort();
+      const asOf = idxTimes.length ? idxTimes[idxTimes.length - 1] : M.dailyAsOf(tradeDate);
+
+      const data: M.OverviewData = {
+        tradeDate,
+        indices,
+        totalAmountWan,
+        totalAmountYi,
+        totalAmountTrillion,
+        resonance,
+        metrics,
+        pools: { zt, zb, dt },
+        leader: M.pickLeader(zt),
+        themes: M.buildThemes(zt),
+        analytics,
+      };
+      return { data, meta: okMeta(source, asOf, fetchedAt, errors) };
+    });
+    if (envelope.data === null) return jsonResponse(502, null, envelope.meta);
+    return jsonResponse(200, envelope.data, envelope.meta);
+  } catch (err) {
+    return failFromError(err, source);
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* /intraday 与 /replay                                                 */
+/* ------------------------------------------------------------------ */
+
+async function replayResponse(c: MarketContext): Promise<Response> {
+  const source = 'proxy.finance.qq.com';
+  const parsed = M.parseSecurityCode(c.req.query('code') ?? '');
+  if (!parsed.ok) return badRequest(parsed.error);
+  const dateRaw = c.req.query('date');
+  let date: string | undefined;
+  if (dateRaw !== undefined && dateRaw.trim() !== '') {
+    if (!M.isValidDateOnly(dateRaw.trim())) return badRequest('date 需为 YYYY-MM-DD 的有效日期');
+    date = dateRaw.trim();
+  }
+  const snapshot = await snapshotGet(c.env, parsed.value.code, date);
+  if (!snapshot) {
+    return jsonResponse(404, null, unavailableMeta(source, [
+      `${parsed.value.code}${date ? ` 在 ${date}` : ''} 没有已采集的分时快照；/replay 与带 date 的 /intraday 只查询已采集数据，不会实时抓取或补造历史分时`,
+    ]));
+  }
+  const data: M.IntradayData = { ...snapshot, origin: 'stored' };
+  return jsonResponse(200, data, {
+    source,
+    asOf: intradayAsOf(snapshot),
+    fetchedAt: snapshot.collectedAt,
+    status: 'ok',
+    errors: [],
+  });
+}
+
+marketRoutes.get('/replay/dates', async (c) => {
+  const source = 'Durable Object SQLite 已采集分时快照';
+  try {
+    const parsed = M.parseSecurityCode(c.req.query('code') ?? '');
+    if (!parsed.ok) return badRequest(parsed.error);
+    const dates = await snapshotDates(c.env, parsed.value.code);
+    if (dates === null) return jsonResponse(502, null, unavailableMeta(source, ['无法读取已采集分时日期记录'], M.nowIso()));
+    const fetchedAt = M.nowIso();
+    return jsonResponse(200, { code: parsed.value.code, dates, count: dates.length }, {
+      source,
+      // 日期索引只有“交易日”信息，不能据此声称为当日 15:00 的完整行情时间。
+      asOf: null,
+      fetchedAt,
+      status: 'ok',
+      errors: [],
+    });
+  } catch (err) {
+    return failFromError(err, source);
+  }
+});
+
+marketRoutes.get('/replay', async (c) => {
+  try {
+    return await replayResponse(c);
+  } catch (err) {
+    return failFromError(err, 'proxy.finance.qq.com');
+  }
+});
+
+marketRoutes.get('/intraday', async (c) => {
+  const source = 'proxy.finance.qq.com';
+  try {
+    const parsed = M.parseSecurityCode(c.req.query('code') ?? '');
+    if (!parsed.ok) return badRequest(parsed.error);
+    const ref = parsed.value;
+    const dateRaw = c.req.query('date');
+    if (dateRaw !== undefined && dateRaw.trim() !== '') {
+      if (!M.isValidDateOnly(dateRaw.trim())) return badRequest('date 需为 YYYY-MM-DD 的有效日期');
+      if (dateRaw.trim() > M.chinaToday()) return badRequest('date 不能晚于今天');
+      return await replayResponse(c);
+    }
+
+    // 不带 date：优先抓取实时分时并回填 SQLite；实时失败才回退已采集快照并标记 partial。
+    let live: M.IntradaySnapshot | null = null;
+    let liveError: string | null = null;
+    try {
+      live = await fetchTencentMinuteSnapshot(ref);
+    } catch (err) {
+      liveError = safeErrorText(err, '腾讯分时请求失败');
+    }
+    if (live) {
+      const data: M.IntradayData = { ...live, origin: 'live' };
+      await snapshotPut(c.env, live);
+      await snapshotWatch(c.env, ref.code);
+      return jsonResponse(200, data, {
+        source,
+        asOf: intradayAsOf(live),
+        fetchedAt: live.collectedAt,
+        status: 'ok',
+        errors: [],
+      });
+    }
+
+    const stored = await snapshotGet(c.env, ref.code);
+    if (stored) {
+      const data: M.IntradayData = { ...stored, origin: 'stored' };
+      return jsonResponse(200, data, {
+        source,
+        asOf: intradayAsOf(stored),
+        fetchedAt: stored.collectedAt,
+        status: 'partial',
+        errors: [`实时分时获取失败，返回已采集快照（采集于 ${stored.collectedAt}）：${liveError ?? '上游不可用'}`],
+      });
+    }
+    return jsonResponse(502, null, unavailableMeta(source, [liveError ?? '腾讯分时未返回数据']));
+  } catch (err) {
+    return failFromError(err, source);
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* /stats 与 /stats.csv 及 CSV 导出                                     */
+/* ------------------------------------------------------------------ */
+
+function statsFailure(errors: string[], fetchedAt: string): M.MarketEnvelope<M.StatsData> {
+  return { data: null, meta: { source: STATS_SOURCE, asOf: null, fetchedAt, status: 'unavailable', errors: uniqueErrors(errors) } };
+}
+
+async function loadStatsEnvelope(env: MarketBindings, days: number): Promise<M.MarketEnvelope<M.StatsData>> {
+  const fetchedAt = M.nowIso();
+  const fail = (errors: string[]) => statsFailure(errors, fetchedAt);
+  const count = days + 10;
+
+  const [shSettled, szSettled] = await Promise.allSettled([
+    fetchTencentKline(INDEX_DEFS[0].ref, count, 'none'),
+    fetchTencentKline(INDEX_DEFS[1].ref, count, 'none'),
+  ]);
+  if (shSettled.status === 'rejected') {
+    return fail([safeErrorText(shSettled.reason, '上证指数日K请求失败，无法确定交易日历')]);
+  }
+  const errors: string[] = [];
+  const shBars = shSettled.value.bars;
+  if (shBars.length === 0) return fail(['上证指数日K未返回交易日数据，无法生成统计']);
+  if (shSettled.value.invalidRows > 0) errors.push(`上证指数日K跳过 ${shSettled.value.invalidRows} 条无效记录`);
+  let szBars: M.KlineBar[] = [];
+  if (szSettled.status === 'fulfilled') {
+    szBars = szSettled.value.bars;
+    if (szSettled.value.invalidRows > 0) errors.push(`深证成指日K跳过 ${szSettled.value.invalidRows} 条无效记录`);
+  } else {
+    errors.push(safeErrorText(szSettled.reason, '深证成指日K请求失败，两市成交额列将为 null'));
+  }
+
+  const shDates = shBars.map((b) => b.date);
+  const szAmount = new Map(szBars.map((b) => [b.date, b.amountWan] as const));
+  const amounts = new Map<string, number | null>();
+  for (const bar of shBars) {
+    const szVal = szAmount.get(bar.date);
+    amounts.set(
+      bar.date,
+      bar.amountWan !== null && szVal !== undefined && szVal !== null ? M.roundTo((bar.amountWan + szVal) / 1e4, 2) : null,
+    );
+  }
+
+  const targetDates = shDates.slice(-days);
+  const allDates = shDates.slice(-(days + 1));
+  if (targetDates.length === 0) return fail(['没有可统计的交易日']);
+  if (targetDates.length < days) errors.push(`交易日历仅取得 ${targetDates.length} 个交易日，少于请求的 ${days} 日`);
+  const targetSet = new Set(targetDates);
+  const latestDate = targetDates[targetDates.length - 1];
+  const latestDate8 = latestDate.replace(/-/g, '');
+  const today8 = M.chinaToday().replace(/-/g, '');
+
+  const poolRequests: Array<{ kind: M.PoolKind; date: string }> = [];
+  for (const d of allDates) {
+    for (const kind of ['zt', 'zb', 'dt'] as const) poolRequests.push({ kind, date: d.replace(/-/g, '') });
+  }
+  for (const d of targetDates) poolRequests.push({ kind: 'prevZt', date: d.replace(/-/g, '') });
+  const poolMap = await fetchPoolsViaStore(env, poolRequests);
+
+  // 上涨/下跌家数：只有最新交易日能从东财 ulist 取得，成功则写入缓存供以后当历史读取。
+  let latestBreadth: Breadth | null = null;
+  try {
+    latestBreadth = await fetchBreadth();
+    await kvPutJson(env, `breadth:v1:${latestDate8}`, latestBreadth, latestDate8 === today8 ? 30 : 12 * 3600);
+  } catch (err) {
+    errors.push(safeErrorText(err, '东财涨跌家数请求失败'));
+    const cached = await kvGetJson<unknown>(env, `breadth:v1:${latestDate8}`);
+    latestBreadth = isBreadth(cached) ? cached : null;
+  }
+  const olderDates = targetDates.filter((d) => d !== latestDate);
+  const olderKeys = olderDates.map((d) => `breadth:v1:${d.replace(/-/g, '')}`);
+  const olderValues = await kvBatchGet<unknown>(env, olderKeys);
+  const olderBreadth = new Map<string, Breadth>();
+  for (const d of olderDates) {
+    const value = olderValues[`breadth:v1:${d.replace(/-/g, '')}`];
+    if (isBreadth(value)) olderBreadth.set(d, value);
+  }
+
+  // 昨日炸板表现：仅最新交易日可用腾讯报价核验（取前一交易日炸板池代码在最新交易日的涨跌幅）。
+  let prevZbPerf: number | null = null;
+  const prevDate = allDates.length >= 2 ? allDates[allDates.length - 2] : null;
+  if (prevDate) {
+    const prevZb = poolItems<'zb'>(poolMap, 'zb', prevDate.replace(/-/g, ''), errors);
+    if (prevZb && prevZb.length > 0) {
+      const refs: M.SecurityRef[] = [];
+      for (const stock of prevZb) {
+        const p = M.parseSecurityCode(stock.code);
+        if (p.ok) refs.push(p.value);
+      }
+      if (refs.length > 0) {
+        try {
+          const qr = await fetchTencentQuotes(refs);
+          errors.push(...qr.errors);
+          const valid = qr.quotes.filter((q) => q.pct !== null && q.time !== null && M.chinaDateOfIso(q.time) === latestDate);
+          if (valid.length > 0) {
+            prevZbPerf = M.roundTo(valid.reduce((sum, q) => sum + (q.pct as number), 0) / valid.length, 2);
+          }
+          if (valid.length < prevZb.length) {
+            errors.push(`昨日炸板表现仅核验 ${valid.length}/${prevZb.length} 只（缺少最新交易日有效报价），其余不计入均值`);
+          }
+        } catch (err) {
+          errors.push(safeErrorText(err, '腾讯报价请求失败，昨日炸板表现为 null'));
+        }
+      }
+    }
+  }
+
+  const inputs: M.StatsDayInput[] = allDates.map((date) => {
+    const date8 = date.replace(/-/g, '');
+    const zt = poolItems<'zt'>(poolMap, 'zt', date8, errors);
+    const zb = poolItems<'zb'>(poolMap, 'zb', date8, errors);
+    const dt = poolItems<'dt'>(poolMap, 'dt', date8, errors);
+    const prevZt = targetSet.has(date) ? poolItems<'prevZt'>(poolMap, 'prevZt', date8, errors) : null;
+    const breadth = date === latestDate ? latestBreadth : olderBreadth.get(date) ?? null;
+    return {
+      date,
+      zt,
+      zb,
+      dt,
+      prevZt,
+      amountYi: amounts.get(date) ?? null,
+      prevZbPerf: date === latestDate ? prevZbPerf : null,
+      upCount: breadth?.upCount ?? null,
+      downCount: breadth?.downCount ?? null,
+    };
+  });
+  const allRows = M.buildStatsRows(inputs);
+  const rows = allRows.filter((r) => targetSet.has(r.date));
+
+  if (rows.every((r) => r.ztCount === null)) {
+    return fail(['近 ' + days + ' 个交易日涨停池均不可用，无法生成统计', ...errors]);
+  }
+
+  const notes: string[] = [];
+  if (rows.some((r) => r.upCount === null || r.downCount === null)) {
+    notes.push('上涨/下跌家数仅最新交易日可从东财取得并写入共享缓存；其余日期为 null');
+  }
+  if (rows.some((r) => r.prevZbPerf === null)) {
+    notes.push('昨日炸板表现（prevZbPerf）仅最新交易日通过腾讯报价核验；其余日期为 null');
+  }
+  if (rows.some((r) => r.ztCount === null || r.zbCount === null || r.dtCount === null)) {
+    notes.push('部分日期的东财池未取到，对应指标为 null，原因见 meta.errors');
+  }
+  if (rows.some((r) => r.prevZtPerf === null || r.prevLbPerf === null)) {
+    notes.push('昨日涨停/连板表现依赖东财昨日涨停池；取不到时为 null，原因见 meta.errors');
+  }
+
+  const data: M.StatsData = {
+    days: rows.length,
+    requestedDays: days,
+    rows,
+    startDate: rows[0]?.date ?? null,
+    endDate: rows[rows.length - 1]?.date ?? null,
+    notes,
+  };
+  return {
+    data,
+    meta: {
+      source: STATS_SOURCE,
+      asOf: M.dailyAsOf(latestDate),
+      fetchedAt,
+      status: errors.length ? 'partial' : 'ok',
+      errors: uniqueErrors(errors),
+    },
+  };
+}
+
+async function handleStats(c: MarketContext, forceCsv: boolean): Promise<Response> {
+  try {
+    const daysRaw = c.req.query('days');
+    let days = 5;
+    if (daysRaw !== undefined && daysRaw.trim() !== '') {
+      if (!/^\d+$/.test(daysRaw.trim())) return badRequest('days 仅支持 5、10、15');
+      days = Number(daysRaw.trim());
+      if (days !== 5 && days !== 10 && days !== 15) return badRequest('days 仅支持 5、10、15');
+    }
+    const formatRaw = c.req.query('format');
+    let csv = forceCsv;
+    if (formatRaw !== undefined && formatRaw.trim() !== '') {
+      const format = formatRaw.trim().toLowerCase();
+      if (format !== 'json' && format !== 'csv') return badRequest('format 仅支持 json 或 csv');
+      csv = csv || format === 'csv';
+    }
+    const envelope = await loadStatsEnvelope(c.env, days);
+    if (envelope.data === null) return jsonResponse(502, null, envelope.meta);
+    if (csv) {
+      const body = M.statsToCsv(envelope.data.rows);
+      return new Response(body, {
+        status: 200,
+        headers: {
+          'content-type': 'text/csv; charset=utf-8',
+          'content-disposition': `attachment; filename="market-stats-${days}d-${envelope.data.endDate ?? 'unknown'}.csv"`,
+          'x-market-status': envelope.meta.status,
+          'x-market-as-of': envelope.meta.asOf ?? '',
+          'x-market-fetched-at': envelope.meta.fetchedAt,
+          'x-market-errors': encodeURIComponent(envelope.meta.errors.join(' | ').slice(0, 1200)),
+        },
+      });
+    }
+    return jsonResponse(200, envelope.data, envelope.meta);
+  } catch (err) {
+    return failFromError(err, STATS_SOURCE);
+  }
+}
+
+marketRoutes.get('/stats', async (c) => handleStats(c, false));
+marketRoutes.get('/stats.csv', async (c) => handleStats(c, true));
+
+/* ------------------------------------------------------------------ */
+/* /auction（竞价一字可核验部分 + 显式未计算说明）                        */
+/* ------------------------------------------------------------------ */
+
+marketRoutes.get('/auction', async (c) => {
+  const source = AUCTION_SOURCE;
+  try {
+    const dateRaw = c.req.query('date');
+    let requestedDate: string | null = null;
+    if (dateRaw !== undefined && dateRaw.trim() !== '') {
+      if (!M.isValidDateOnly(dateRaw.trim())) return badRequest('date 需为 YYYY-MM-DD 的有效日期');
+      requestedDate = dateRaw.trim();
+      if (requestedDate > M.chinaToday()) return badRequest('date 不能晚于今天');
+    }
+
+    // 最近约 600 个交易日（约 2.5 年）作为可验证交易日历。
+    const cal = await fetchTencentKline(INDEX_DEFS[0].ref, 600, 'none');
+    const calendar = cal.bars.map((b) => b.date);
+    if (calendar.length === 0) throw new UpstreamError('腾讯上证指数日K未返回交易日历，无法核验竞价日期');
+    const latestTradingDate = calendar[calendar.length - 1];
+    const date = requestedDate ?? latestTradingDate;
+    if (requestedDate && !calendar.includes(requestedDate)) {
+      return badRequest(`date=${requestedDate} 不在可验证的交易日历内（不是交易日或早于可查询范围）`);
+    }
+
+    const date8 = date.replace(/-/g, '');
+    const poolMap = await fetchPoolsViaStore(c.env, [
+      { kind: 'zt', date: date8 },
+      { kind: 'zb', date: date8 },
+    ]);
+    const errors: string[] = [];
+    const zt = poolItems<'zt'>(poolMap, 'zt', date8, errors);
+    const zb = poolItems<'zb'>(poolMap, 'zb', date8, errors);
+    if (zt === null && zb === null) {
+      return jsonResponse(502, null, unavailableMeta(source, ['东财涨停池与炸板池均获取失败，无法核验竞价一字板', ...errors]));
+    }
+
+    const preliminary = M.extractAuctionYiziStocks(zt, zb);
+    const openPrices: Record<string, M.AuctionOpenPrice> = {};
+    let asOf: string | null = M.dailyAsOf(date);
+
+    if (preliminary.length > 0) {
+      if (date === latestTradingDate) {
+        // 最新交易日：腾讯实时/最新报价里 open + prevClose 即可核验开盘涨幅。
+        const refs: M.SecurityRef[] = [];
+        for (const stock of preliminary) {
+          const p = M.parseSecurityCode(stock.code);
+          if (p.ok) refs.push(p.value);
+        }
+        try {
+          const result = await fetchTencentQuotes(refs);
+          errors.push(...result.errors);
+          const byCode = new Map(result.quotes.map((q) => [q.code, q]));
+          for (const stock of preliminary) {
+            const q = byCode.get(stock.code);
+            if (q && q.open !== null && q.prevClose !== null && q.time !== null && M.chinaDateOfIso(q.time) === date) {
+              openPrices[stock.code] = { open: q.open, prevClose: q.prevClose };
+            }
+          }
+          const quoteTimes = result.quotes.map((q) => q.time).filter((t): t is string => t !== null).sort();
+          if (quoteTimes.length > 0) asOf = quoteTimes[quoteTimes.length - 1];
+        } catch (err) {
+          errors.push(safeErrorText(err, '腾讯报价请求失败，无法核验开盘涨幅'));
+        }
+      } else {
+        // 历史交易日：逐股取不复权日K，用目标日 open 与前一根 K 线 close 核验。
+        const verifyList = preliminary.slice(0, 30);
+        if (preliminary.length > 30) errors.push(`历史竞价一字板共 ${preliminary.length} 只，仅核验前 30 只开盘涨幅`);
+        const calendarDays = Math.max(
+          1,
+          Math.ceil((Date.parse(`${date}T00:00:00Z`) - Date.parse(`${latestTradingDate}T00:00:00Z`)) / 86400000),
+        );
+        const klineCount = Math.min(500, Math.max(20, Math.ceil(calendarDays * 0.8) + 15));
+        const verified = await mapLimit(verifyList, 6, async (stock): Promise<{ code: string; open: number; prevClose: number } | null> => {
+          const p = M.parseSecurityCode(stock.code);
+          if (!p.ok) return null;
+          try {
+            const k = await fetchTencentKline(p.value, klineCount, 'none');
+            const idx = k.bars.findIndex((b) => b.date === date);
+            if (idx <= 0) return null;
+            return { code: stock.code, open: k.bars[idx].open, prevClose: k.bars[idx - 1].close };
+          } catch (err) {
+            errors.push(safeErrorText(err, `腾讯K线核验 ${stock.code} 失败`));
+            return null;
+          }
+        });
+        for (const item of verified) {
+          if (item) openPrices[item.code] = { open: item.open, prevClose: item.prevClose };
+        }
+      }
+    }
+
+    const data = M.buildAuctionData({ date, latestTradingDate, zt, zb, openPrices });
+    if (data.isLatestTradingDay && data.auctionYiziStocks.length > 0) {
+      try {
+        const snapshot = await fetchCoreThemeSnapshot(data.auctionYiziStocks);
+        if (snapshot.coveredStocks > 0) {
+          data.candidateThemes = M.findThemeCandidates(data.auctionYiziStocks, snapshot.map, 2).slice(0, 20);
+          data.themeEvidence = {
+            basis: 'current-f10-precise-snapshot', queriedAt: M.nowIso(),
+            coveredStocks: snapshot.coveredStocks, totalStocks: data.auctionYiziStocks.length,
+            pagesFetched: snapshot.pagesFetched, truncated: snapshot.truncated,
+            limitation: '当前 F10 精准概念快照，不是带生效日期的历史成分；可能遗漏/截面漂移。仅作同日候选辅助，不证明此前未发酵，未执行两条策略。',
+          };
+          data.notComputed = data.notComputed.filter((x) => x !== 'candidateThemes');
+          data.unverified = data.unverified.filter((x) => !x.includes('candidateThemes')).concat(data.themeEvidence.limitation);
+          data.summary += ` 当前题材候选 ${data.candidateThemes.length} 个（${snapshot.coveredStocks}/${data.auctionYiziStocks.length} 只有概念映射${snapshot.truncated ? '，源分页被截断' : ''}）；仅当前快照，非历史成分核验。`;
+          data.provisionalThemes = await buildProvisionalThemes(c.env, date, calendar, zt, data.candidateThemes, data.auctionYiziStocks, errors);
+          data.summary += ` 辅助回溯发现 ${data.provisionalThemes.strategy20cm.length + data.provisionalThemes.strategyPositionBoard.length} 条观察候选（当前成分回溯，非原版完整策略）。`;
+        } else errors.push('F10 当前精准概念快照未覆盖任何竞价一字股，candidateThemes 仍未计算');
+      } catch (err) {
+        errors.push(safeErrorText(err, 'F10 当前题材快照请求失败，candidateThemes 未计算'));
+      }
+    }
+    if (data.openPctMissing > 0) {
+      errors.push(`${data.openPctMissing} 只竞价一字板缺少可核验的目标日开盘价/昨收，openPct 标记为 null`);
+    }
+    const meta: M.MarketMeta = {
+      source,
+      asOf,
+      fetchedAt: M.nowIso(),
+      status: 'partial',
+      errors: uniqueErrors(errors),
+    };
+    return jsonResponse(200, data, meta);
+  } catch (err) {
+    return failFromError(err, source);
+  }
+});

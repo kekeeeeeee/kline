@@ -1,0 +1,32 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+.dev.vars
+
+# Local runtime & caches
+.appdata-local/
+.crewai-data/
+.uv-cache/
+.venv/
+.wrangler/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Node / Frontend
+node_modules/
+dist/
+coverage/
+playwright-report/
+test-results/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
