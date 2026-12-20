@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96">
+  <defs>
+    <linearGradient id="night" x1="0.18" y1="0" x2="0.7" y2="1">
+      <stop stop-color="#273957"/><stop offset=".49" stop-color="#121f36"/><stop offset="1" stop-color="#080f20"/>
+    </linearGradient>
+    <radialGradient id="cool" cx=".17" cy=".65" r=".55">
+      <stop stop-color="#00ceb3" stop-opacity=".19"/><stop offset="1" stop-color="#00ceb3" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="warm" cx=".83" cy=".19" r=".64">
+      <stop stop-color="#ff475e" stop-opacity=".24"/><stop offset="1" stop-color="#ff475e" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="edge" x2=".2" y2="1">
+      <stop stop-color="#e0edff" stop-opacity=".45"/><stop offset=".5" stop-color="#d4e1ff" stop-opacity=".08"/><stop offset="1" stop-color="#becfff" stop-opacity=".18"/>
+    </linearGradient>
+    <linearGradient id="jade" x1="0" y1="0" x2=".2" y2="1">
+      <stop stop-color="#69ffdf"/><stop offset=".44" stop-color="#29e3bd"/><stop offset="1" stop-color="#04b89e"/>
+    </linearGradient>
+    <linearGradient id="coral" x1="0" y1="0" x2=".2" y2="1">
+      <stop stop-color="#ff9480"/><stop offset=".46" stop-color="#ff5c5f"/><stop offset="1" stop-color="#ff344f"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0" y1=".94" x2="1" y2="0">
+      <stop stop-color="#ffae31"/><stop offset=".58" stop-color="#ffd46a"/><stop offset="1" stop-color="#fff1b2"/>
+    </linearGradient>
+    <path id="tile" d="M48 2C67.7 2 77.6 2 84.4 7.4C92.9 14.2 94 22 94 48S92.9 81.8 84.4 88.6C77.6 94 67.7 94 48 94S18.4 94 11.6 88.6C3.1 81.8 2 74 2 48S3.1 14.2 11.6 7.4C18.4 2 28.3 2 48 2Z"/>
+  </defs>
+  <use href="#tile" fill="url(#night)"/>
+  <use href="#tile" fill="url(#cool)"/>
+  <use href="#tile" fill="url(#warm)" stroke="url(#edge)" stroke-width="1.3"/>
+  <g stroke-width="4" stroke-linecap="round">
+    <path stroke="#32e6bf" d="M25 35V67"/>
+    <path stroke="#ff6166" d="M46 24V59M67 14V45"/>
+  </g>
+  <rect x="18" y="41" width="14" height="20" rx="3.2" fill="url(#jade)"/>
+  <rect x="39" y="30" width="14" height="23" rx="3.2" fill="url(#coral)"/>
+  <rect x="60" y="20" width="14" height="19" rx="3.2" fill="url(#coral)"/>
+  <path fill="url(#gold)" d="M16 77.5C37 73.4 59 63.2 78.5 42.5C80.7 40.1 84.8 42.9 82.9 45.8C68.4 67.7 43.3 79.2 16.2 79.3C15 79.3 14.8 77.8 16 77.5Z"/>
+</svg>

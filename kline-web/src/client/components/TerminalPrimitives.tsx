@@ -6,20 +6,9 @@ import { columnLabel, extractTable } from '../market';
 type TableData = ReturnType<typeof extractTable>;
 import { errorMessage } from '../api';
 
-/* ------------------------------ BrandMark ------------------------------ */
-
+/** 与桌面快捷方式、浏览器标签页同款的矢量标志。 */
 export function BrandMark({ size = 28 }: { size?: number }) {
-  return (
-    <svg width={size} height={size} viewBox="0 0 36 36" fill="none" aria-hidden="true" className="shrink-0">
-      <rect width="36" height="36" rx="7" fill="#131A27" stroke="#29354B" strokeWidth="1.2" />
-      <line x1="11" y1="8" x2="11" y2="28" stroke="#089981" strokeWidth="1.6" />
-      <rect x="8.5" y="13" width="5" height="9" rx="1" fill="#089981" />
-      <line x1="18" y1="7" x2="18" y2="27" stroke="#F23645" strokeWidth="1.6" />
-      <rect x="15.5" y="10" width="5" height="11" rx="1" fill="#F23645" />
-      <line x1="25" y1="10" x2="25" y2="29" stroke="#F23645" strokeWidth="1.6" />
-      <rect x="22.5" y="14" width="5" height="10" rx="1" fill="#F23645" />
-    </svg>
-  );
+  return <img src="/kline.svg" width={size} height={size} alt="" className="shrink-0" />;
 }
 
 /* ------------------------------ Spinner & Button ------------------------------ */

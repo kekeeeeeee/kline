@@ -23,6 +23,8 @@ npm run bootstrap:local         # 读取本地管理员凭据，只 POST 初始�
 
 ### 桌面快捷方式（仅本机）
 
+在 Windows PowerShell 中进入 `kline-web`，执行 `& .\scripts\install-desktop.ps1` 即可创建或更新桌面入口。脚本将 `assets/kline.ico` 按更新时间复制到 Git 忽略的 `assets/desktop.local/`，让 Windows 在图标更新后使用新路径。该目录是快捷方式的图标来源，清理后请重新执行脚本。安装快捷方式本身不启动服务、不写入数据库。
+
 桌面上的 `Kline 本地看盘.lnk` 双击后调用 `scripts/start-local.ps1`：若本地服务未运行，会检查初始化、构建、应用本地 D1 迁移、在隐藏窗口启动只绑定 `127.0.0.1:8787` 的 Wrangler，健康检查通过后打开默认浏览器；如果服务已运行则直接打开。失败会弹出提示，日志在 `.wrangler\startup-*.log`、`.wrangler\preview-server.*.log`。项目根目录的 `启动Kline本地预览.cmd` 是同一启动器的文件资源管理器入口。
 
 本地预览使用普通成员 `preview@kline.local`（无 TOTP，仅用于回环预览；管理员仍强制 TOTP）。密码只在本机 `.wrangler/local-viewer.json` 和桌面的 `Kline本地预览账号.txt`，均不进仓库。这是供本地查看的演示账号，不应复制到生产数据库；结束时可在本机 D1 停用它。快捷方式只负责本机启动，不部署 Cloudflare、不改变生产配置。
