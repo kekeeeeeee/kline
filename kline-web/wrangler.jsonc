@@ -7,7 +7,7 @@
   "observability": { "enabled": false },
   "d1_databases": [{
     "binding": "DB", "database_name": "kline-db",
-    "database_id": "00000000-0000-0000-0000-000000000000", "migrations_dir": "migrations"
+    "database_id": "574e7691-5ed7-4923-bb72-7c914488c012", "migrations_dir": "migrations"
   }],
   "durable_objects": { "bindings": [{ "name": "MARKET", "class_name": "MarketFeed" }, { "name": "RESEARCH", "class_name": "ResearchRunner" }] },
   "migrations": [{ "tag": "v1-market-feed", "new_sqlite_classes": ["MarketFeed", "ResearchRunner"] }],
@@ -15,5 +15,6 @@
     "directory": "./dist/client", "not_found_handling": "single-page-application",
     "run_worker_first": ["/api/*"]
   },
-  "routes": [], "vars": { "APP_NAME": "Kline" }
+  "workers_dev": true,
+  "routes": [{ "pattern": "kline.loc.cc", "custom_domain": true }], "vars": { "APP_NAME": "Kline", "APP_ORIGIN": "https://kline.loc.cc" }
 }
