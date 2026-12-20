@@ -24,13 +24,11 @@ function deniedError(): ApiError { return new ApiError(401, 'INVALID_CREDENTIALS
 export function publicUser(s: { userId: string; email: string; name: string; role: Role; mfaEnabled: boolean }, authLevel: Session['authLevel'] = 'full') {
   return { id: s.userId, email: s.email, name: s.name, role: s.role, mfaEnabled: s.mfaEnabled, mfaRequired: s.role === 'admin' && (!s.mfaEnabled || authLevel !== 'full') };
 }
-function sessionView(s: Session) {
-  return { user: publicUser(s, s.authLevel), csrfToken: s.authLevel === 'full' ? undefined : undefined, authLevel: s.authLevel };
-}
 
 export async function logAudit(env: Env, req: Request, actorId: string | null, action: string, targetType: string | null = null, targetId: string | null = null, result = 'ok', detail?: string): Promise<void> {
   try {
-    const source = req.headers.get('CF-Connecting-IP') || 'local';
+    // 审计日志与限流共用同一客户端来源提取口径，避免代理场景下来源哈希不一致。
+    const source = sourceId(req);
     const sourceHash = await mac(secret(env), 'source', source);
     await env.DB.prepare('INSERT INTO audit_events (id,at,actor_id,action,target_type,target_id,result,request_source_hash,detail) VALUES (?,?,?,?,?,?,?,?,?)')
       .bind(uid(), now(), actorId, action, targetType, targetId, result, sourceHash, detail?.slice(0, 500) ?? null).run();
@@ -41,9 +39,16 @@ export function sourceId(req: Request): string {
   return req.headers.get('CF-Connecting-IP') || req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'local';
 }
 export async function rateAllowed(env: Env, scope: string, subject: string, max: number, windowSec: number): Promise<boolean> {
-  const starts = Math.floor(now() / 1000 / windowSec) * windowSec;
+  const nowSec = Math.floor(now() / 1000);
+  const starts = Math.floor(nowSec / windowSec) * windowSec;
   const key = await mac(secret(env), `rate:${scope}`, subject);
   const row = await env.DB.prepare('INSERT INTO rate_limits (scope,subject_hmac,window_start,attempts) VALUES (?,?,?,1) ON CONFLICT(scope,subject_hmac,window_start) DO UPDATE SET attempts=attempts+1 RETURNING attempts').bind(scope, key, starts).first<{ attempts: number }>();
+  // 新时间窗口首次写入时顺带清理 24 小时前的过期限流记录，防止 D1 长期累积膨胀。
+  if ((row?.attempts ?? 1) === 1) {
+    try {
+      await env.DB.prepare('DELETE FROM rate_limits WHERE window_start < ?').bind(nowSec - 86_400).run();
+    } catch { /* 清理失败不影响本次限流判定。 */ }
+  }
   return (row?.attempts ?? 1) <= max;
 }
 function tooMany(): ApiError { return new ApiError(429, 'RATE_LIMITED', '尝试次数过多，请稍后再试'); }
@@ -135,7 +140,6 @@ async function verifyRecovery(env: Env, userId: string, otp: unknown): Promise<b
   }
   return false;
 }
-function escapeCsvNoop(): void {}
 
 export const authRoutes = new Hono<{ Bindings: Env; Variables: { session: Session } }>();
 
@@ -189,7 +193,7 @@ authRoutes.post('/register', async (c) => {
     c.env.DB.prepare("INSERT INTO users (id,email,name,password_hash,role,status,created_at,updated_at) SELECT ?,?,?,?, 'member','active',?,? WHERE EXISTS (SELECT 1 FROM invites WHERE id=? AND code_hmac=? AND status='active' AND expires_at>?)").bind(userId, email, name, passwordHash, t, t, inv.id, codeHmac, t),
     c.env.DB.prepare("UPDATE invites SET status='used',used_by=?,used_at=? WHERE id=? AND status='active' AND expires_at>? RETURNING id").bind(userId, t, inv.id, t),
     c.env.DB.prepare("INSERT INTO audit_events (id,at,actor_id,action,target_type,target_id,result,request_source_hash) SELECT CASE WHEN EXISTS (SELECT 1 FROM invites WHERE id=? AND status='used' AND used_by=?) THEN ? ELSE NULL END,?,?,?,?,?,?,? ").bind(inv.id, userId, auditId, t, userId, 'auth.register', 'user', userId, 'ok', sourceHash),
-    c.env.DB.prepare("INSERT INTO sessions (id,token_hash,csrf_hash,user_id,auth_level,created_at,idle_expires_at,expires_at,last_seen_at,source_hash) SELECT ?,?,?,?, 'full',?,?,?,?,? WHERE EXISTS (SELECT 1 FROM users WHERE id=?)").bind(sid, tokenHash, csrfHash, userId, t, t + IDLE, t + ABS, t, sourceHash, userId),
+    c.env.DB.prepare("INSERT INTO sessions (id,token_hash,csrf_hash,user_id,auth_level,created_at,idle_expires_at,expires_at,last_seen_at,source_hash) SELECT ?,?,?,?, 'password',?,?,?,?,? WHERE EXISTS (SELECT 1 FROM users WHERE id=?)").bind(sid, tokenHash, csrfHash, userId, t, t + IDLE, t + ABS, t, sourceHash, userId),
   ];
   try {
     const results = await c.env.DB.batch(statements);
@@ -204,7 +208,7 @@ authRoutes.post('/register', async (c) => {
   }
   setSessionCookie(c, sessionToken);
   await logAudit(c.env, c.req.raw, userId, 'invite.consume', 'invite', inv.id);
-  return c.json({ ok: true, user: publicUser({ userId, email, name, role: 'member', mfaEnabled: false }), csrfToken: csrf }, 201);
+  return c.json({ ok: true, user: publicUser({ userId, email, name, role: 'member', mfaEnabled: false }, 'password'), csrfToken: csrf, authLevel: 'password' }, 201);
 });
 
 authRoutes.post('/login', async (c) => {
@@ -299,12 +303,22 @@ authRoutes.post('/reset', async (c) => {
   const r = await c.env.DB.prepare('SELECT id,user_id FROM password_resets WHERE token_hmac=? AND used_at IS NULL AND expires_at>?').bind(tokenHmac, t).first<{ id: string; user_id: string }>();
   if (!r) throw new ApiError(400, 'RESET_INVALID', '重置链接无效或已过期');
   const hash = await hashPassword(password);
-  try { await c.env.DB.batch([
-    c.env.DB.prepare('UPDATE password_resets SET used_at=? WHERE id=? AND used_at IS NULL RETURNING id').bind(t, r.id),
-    c.env.DB.prepare('UPDATE users SET password_hash=?,updated_at=? WHERE id=?').bind(hash, t, r.user_id),
-    c.env.DB.prepare('DELETE FROM sessions WHERE user_id=?').bind(r.user_id),
-    c.env.DB.prepare("INSERT INTO audit_events (id,at,actor_id,action,target_id,result) VALUES (?,?,?,?,?,?)").bind(uid(), t, r.user_id, 'auth.password.reset', r.user_id, 'ok'),
-  ]); } catch { throw new ApiError(400, 'RESET_INVALID', '重置链接无效或已过期'); }
+  const resetAuditId = uid();
+  // D1 单事务原子守卫：仅当重置单据仍未消费且未过期时才更新口令与清理旧会话；
+  // 并发重放时 audit_events.id 命中 NOT NULL 约束导致整批回滚，避免覆盖有效口令。
+  try {
+    const results = await c.env.DB.batch([
+      c.env.DB.prepare('UPDATE users SET password_hash=?,updated_at=? WHERE id=? AND EXISTS (SELECT 1 FROM password_resets WHERE id=? AND used_at IS NULL AND expires_at>?)').bind(hash, t, r.user_id, r.id, t),
+      c.env.DB.prepare('DELETE FROM sessions WHERE user_id=? AND EXISTS (SELECT 1 FROM password_resets WHERE id=? AND used_at IS NULL AND expires_at>?)').bind(r.user_id, r.id, t),
+      c.env.DB.prepare("INSERT INTO audit_events (id,at,actor_id,action,target_type,target_id,result) SELECT CASE WHEN EXISTS (SELECT 1 FROM password_resets WHERE id=? AND used_at IS NULL AND expires_at>?) THEN ? ELSE NULL END, ?, ?, 'auth.password.reset', 'user', ?, 'ok'").bind(r.id, t, resetAuditId, t, r.user_id, r.user_id),
+      c.env.DB.prepare('UPDATE password_resets SET used_at=? WHERE id=? AND used_at IS NULL AND expires_at>? RETURNING id').bind(t, r.id, t),
+    ]);
+    const consumed = results[3]?.results as Array<{ id?: string }> | undefined;
+    if (!consumed || consumed.length === 0) throw new ApiError(400, 'RESET_INVALID', '重置链接无效或已过期');
+  } catch (e) {
+    if (e instanceof ApiError) throw e;
+    throw new ApiError(400, 'RESET_INVALID', '重置链接无效或已过期');
+  }
   return c.json({ ok: true });
 });
 

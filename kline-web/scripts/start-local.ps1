@@ -1,5 +1,13 @@
 ﻿param([switch]$NoBrowser)
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.UTF8Encoding]::new()
+# 兜底注入 D 盘 Node.js 路径（避免刚安装完未重启资源管理器时双击找不到 node）
+if ((Test-Path -LiteralPath 'D:\Programs\nodejs') -and ($env:Path -notlike '*D:\Programs\nodejs*')) {
+  $env:Path = "D:\Programs\nodejs;$env:Path"
+}
+# 直连国内公开行情域名，避免本机系统代理劫持
+$env:NO_PROXY = 'eastmoney.com,sina.com.cn,gtimg.cn,qq.com,localhost,127.0.0.1'
 $Root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Set-Location -LiteralPath $Root
 $logDir = Join-Path $Root '.wrangler'

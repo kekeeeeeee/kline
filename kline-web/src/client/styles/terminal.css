@@ -1,0 +1,110 @@
+@import "tailwindcss";
+
+@theme {
+  --color-terminal-bg: #0b0e11;
+  --color-terminal-panel: #11151c;
+  --color-terminal-panel-2: #171c26;
+  --color-terminal-panel-3: #1e2532;
+  --color-terminal-border: #222938;
+  --color-terminal-border-strong: #323c50;
+  --color-terminal-text: #e6ecf5;
+  --color-terminal-text-2: #a9b5c7;
+  --color-terminal-muted: #6e7b91;
+  --color-up: #f23645;
+  --color-up-soft: rgba(242, 54, 69, 0.14);
+  --color-down: #089981;
+  --color-down-soft: rgba(8, 153, 129, 0.14);
+  --color-accent: #2962ff;
+  --color-accent-soft: rgba(41, 98, 255, 0.16);
+  --color-gold: #f5b942;
+  --color-gold-soft: rgba(245, 185, 66, 0.14);
+  --font-sans: "Inter", "PingFang SC", "Microsoft YaHei", "Segoe UI", system-ui, sans-serif;
+  --font-num: "DIN Alternate", "Bahnschrift", "JetBrains Mono", "Roboto Mono", Consolas, monospace;
+}
+
+@layer base {
+  html {
+    color-scheme: dark;
+    background-color: #0b0e11;
+    color: #e6ecf5;
+    font-family: var(--font-sans);
+    font-size: 13px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background-color: #0b0e11;
+    color: #e6ecf5;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #2a3345 transparent;
+  }
+
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: #2a3345;
+    border-radius: 3px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+}
+
+/* 等宽数字与 A 股红涨绿跌语义类 */
+.num {
+  font-family: var(--font-num);
+  font-variant-numeric: tabular-nums;
+}
+
+.tone-up {
+  color: #f23645 !important;
+}
+
+.tone-down {
+  color: #089981 !important;
+}
+
+.tone-flat {
+  color: #8a94a6 !important;
+}
+
+.tone-gold {
+  color: #f5b942 !important;
+}
+
+/* 输入框统一紧凑金融风格 */
+.t-input {
+  background-color: #0d1117;
+  border: 1px solid #252e40;
+  color: #e6ecf5;
+  border-radius: 4px;
+  padding: 6px 10px;
+  font-size: 13px;
+  outline: none;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.t-input:focus {
+  border-color: #2962ff;
+  background-color: #10151f;
+}
+
+.t-input::placeholder {
+  color: #5b677c;
+}
+
+.t-input:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
