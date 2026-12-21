@@ -1350,6 +1350,68 @@ function csvCell(value: string | number | null): string {
   return text;
 }
 
+/** 昨日炸板表现等来自开盘啦历史张停表现接口的解析结果。 */
+export type KaipanlaZteSnapshot = {
+  /** 二连板家数（info[1]）。 */
+  lb2: number | null;
+  /** 三连板家数（info[2]）。 */
+  lb3: number | null;
+  /** 四板及以上家数（info[3]）。 */
+  lb4Plus: number | null;
+  /** 炸板率（%，info[7]）。 */
+  zbRate: number | null;
+  /** 昨日涨停表现（%，info[8]）。 */
+  prevZtPerf: number | null;
+  /** 昨日连板表现（%，info[9]）。 */
+  prevLbPerf: number | null;
+  /** 昨日炸板表现（%，info[10]）。 */
+  prevZbPerf: number | null;
+};
+
+/**
+ * 解析开盘啦 `HisHomeDingPan/ZhangTingExpression` 响应。
+ * 该接口无完整签名时会返回包含 `"longhuvip.com"` 的占位数组，必须显式拦截。
+ */
+export function parseKaipanlaZtePayload(payload: unknown): KaipanlaZteSnapshot | null {
+  if (!isRecord(payload)) return null;
+  // 拦截风控占位假数据
+  if (Array.isArray(payload.list) && JSON.stringify(payload.list).includes('longhuvip.com')) {
+    return null;
+  }
+  const errcode = payload.errcode;
+  if (errcode !== undefined && String(errcode) !== '0') return null;
+  if (!Array.isArray(payload.info) || payload.info.length < 11) return null;
+  const info = payload.info;
+  const numAt = (idx: number, digits = 2): number | null => {
+    const n = toFiniteNumber(info[idx]);
+    return n === null ? null : roundTo(n, digits);
+  };
+  return {
+    lb2: numAt(1, 0),
+    lb3: numAt(2, 0),
+    lb4Plus: numAt(3, 0),
+    zbRate: numAt(7, 2),
+    prevZtPerf: numAt(8, 2),
+    prevLbPerf: numAt(9, 2),
+    prevZbPerf: numAt(10, 2),
+  };
+}
+
+/**
+ * 解析财联社 `x-quote.cls.cn/quote/index/home` 的全市场涨跌分布。
+ * 只接受 `code === 200` 且含非负整数 rise_num/fall_num 的真实响应。
+ */
+export function parseClsBreadthPayload(payload: unknown): { upCount: number; downCount: number } | null {
+  if (!isRecord(payload) || Number(payload.code) !== 200) return null;
+  const data = isRecord(payload.data) ? payload.data : null;
+  const dis = data && isRecord(data.up_down_dis) ? data.up_down_dis : null;
+  if (!dis) return null;
+  const up = toFiniteNumber(dis.rise_num);
+  const down = toFiniteNumber(dis.fall_num);
+  if (up === null || down === null || up < 0 || down < 0 || (up === 0 && down === 0)) return null;
+  return { upCount: Math.round(up), downCount: Math.round(down) };
+}
+
 /** 统计表 CSV（UTF-8 BOM、CRLF、中文表头）；null 输出为空单元格。 */
 export function statsToCsv(rows: readonly StatsRow[]): string {
   const lines: string[] = [STATS_CSV_HEADERS.map((h) => csvCell(h)).join(',')];

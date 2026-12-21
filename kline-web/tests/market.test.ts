@@ -23,6 +23,8 @@ import {
   replayPoints,
   findThemeCandidates,
   evaluateThemeHistory,
+  parseClsBreadthPayload,
+  parseKaipanlaZtePayload,
   statsToCsv,
   type StatsDayInput,
   type ZtPoolStock,
@@ -320,6 +322,37 @@ describe('近N日统计与 CSV', () => {
     expect(withComma).toContain('"高标,股份"');
     expect(csv).not.toContain('undefined');
     expect(csv).not.toContain('NaN');
+  });
+});
+
+describe('财联社涨跌家数与开盘啦历史张停表现解析', () => {
+  it('解析财联社全市场涨跌分布并拒绝无效或全零响应', () => {
+    expect(parseClsBreadthPayload({ code: 200, data: { up_down_dis: { rise_num: 4389, fall_num: 744 } } })).toEqual({
+      upCount: 4389,
+      downCount: 744,
+    });
+    expect(parseClsBreadthPayload({ code: 500, data: { up_down_dis: { rise_num: 100, fall_num: 50 } } })).toBeNull();
+    expect(parseClsBreadthPayload({ code: 200, data: { up_down_dis: { rise_num: 0, fall_num: 0 } } })).toBeNull();
+    expect(parseClsBreadthPayload({ code: 200, data: {} })).toBeNull();
+  });
+
+  it('解析开盘啦 ZhangTingExpression 并拦截 longhuvip.com 风控假数据与 errcode', () => {
+    const ok = parseKaipanlaZtePayload({
+      errcode: '0',
+      info: [40, 8, 2, 0, 20, 33.3333, 0, 25.3731, 1.966, 2.926, -0.871, '题材存在炒作机会'],
+    });
+    expect(ok).toEqual({
+      lb2: 8,
+      lb3: 2,
+      lb4Plus: 0,
+      zbRate: 25.37,
+      prevZtPerf: 1.97,
+      prevLbPerf: 2.93,
+      prevZbPerf: -0.87,
+    });
+    expect(parseKaipanlaZtePayload({ errcode: '1020', errmsg: '参数出错' })).toBeNull();
+    expect(parseKaipanlaZtePayload({ list: [['longhuvip.com', 'longhuvip.com']] })).toBeNull();
+    expect(parseKaipanlaZtePayload({ errcode: '0', info: [1, 2, 3] })).toBeNull();
   });
 });
 

@@ -32,6 +32,8 @@ const ALLOWED_HOSTS = new Set([
   'push2ex.eastmoney.com',
   'push2.eastmoney.com',
   'datacenter.eastmoney.com',
+  'x-quote.cls.cn',
+  'apphis.longhuvip.com',
 ]);
 
 const MAX_BODY_BYTES = 3 * 1024 * 1024;
@@ -39,9 +41,13 @@ const DEFAULT_TIMEOUT_MS = 8000;
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36';
 const EM_HEADERS: Record<string, string> = { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/ztb/detail' };
 const TENCENT_HEADERS: Record<string, string> = { 'User-Agent': UA };
+const KPL_HEADERS: Record<string, string> = {
+  'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+  'User-Agent': 'lhb/5.17.9 (com.kaipanla.www; build:0; iOS 16.6.0) Alamofire/4.9.1',
+};
 
 const OVERVIEW_SOURCE = 'qt.gtimg.cn+proxy.finance.qq.com+push2ex.eastmoney.com';
-const STATS_SOURCE = 'proxy.finance.qq.com+push2ex.eastmoney.com+push2.eastmoney.com+qt.gtimg.cn';
+const STATS_SOURCE = 'proxy.finance.qq.com+push2ex.eastmoney.com+apphis.longhuvip.com+x-quote.cls.cn+qt.gtimg.cn';
 const AUCTION_SOURCE = 'proxy.finance.qq.com+push2ex.eastmoney.com+qt.gtimg.cn+datacenter.eastmoney.com';
 
 const POOL_LABEL_CN: Record<M.PoolKind, string> = { zt: '涨停池', zb: '炸板池', dt: '跌停池', prevZt: '昨日涨停池' };
@@ -123,7 +129,12 @@ function failFromError(err: unknown, source: string): Response {
 /* 带 allowlist、超时、大小上限的上游 fetch                              */
 /* ------------------------------------------------------------------ */
 
-type FetchOptions = { timeoutMs?: number; headers?: Record<string, string> };
+type FetchOptions = {
+  method?: 'GET' | 'POST';
+  body?: string;
+  timeoutMs?: number;
+  headers?: Record<string, string>;
+};
 
 async function fetchBytes(url: URL, options: FetchOptions = {}): Promise<ArrayBuffer> {
   if (url.protocol !== 'https:' || !ALLOWED_HOSTS.has(url.hostname)) {
@@ -134,8 +145,9 @@ async function fetchBytes(url: URL, options: FetchOptions = {}): Promise<ArrayBu
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url.toString(), {
-      method: 'GET',
+      method: options.method ?? 'GET',
       headers: options.headers ?? {},
+      body: options.body,
       redirect: 'manual',
       signal: controller.signal,
     });
@@ -400,33 +412,145 @@ async function buildProvisionalThemes(env: MarketBindings, date: string, calenda
   }
   result.strategy20cm.sort((a, b) => (b.openPct ?? -1) - (a.openPct ?? -1) || (a.code < b.code ? -1 : 1)); if (missingQuotes) result.notes.push(`${missingQuotes} 个候选缺少同日有效报价/开盘价，已排除，不补 0。`); if (pe.length) result.notes.push(...pe.slice(0, 2)); return result;
 }
-type Breadth = { upCount: number; downCount: number };
+type Breadth = { upCount: number; downCount: number; source: string };
 
-function isBreadth(value: unknown): value is Breadth {
+function isBreadth(value: unknown): value is { upCount: number; downCount: number } {
   return M.isRecord(value) && typeof value.upCount === 'number' && Number.isFinite(value.upCount) &&
     typeof value.downCount === 'number' && Number.isFinite(value.downCount);
 }
 
-/** 东财 ulist：上证 + 深证成指贡献的上涨/下跌家数（仅代表最新交易日）。 */
+/** 财联社首页全 A 涨跌分布（优先源，本机与国内网络响应快且稳定）；失败再回退东财 ulist。 */
 async function fetchBreadth(): Promise<Breadth> {
+  let clsErr: unknown = null;
+  try {
+    const clsUrl = new URL('https://x-quote.cls.cn/quote/index/home?app=CailianpressWeb&os=web&sv=7.7.5');
+    const clsPayload = await fetchJson(clsUrl, { headers: TENCENT_HEADERS, timeoutMs: 5000 });
+    const parsed = M.parseClsBreadthPayload(clsPayload);
+    if (parsed) return { ...parsed, source: 'cls' };
+    clsErr = new UpstreamError('财联社涨跌家数响应结构无效');
+  } catch (err) {
+    clsErr = err;
+  }
+
   const url = new URL('https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&secids=1.000001,0.399001&fields=f104,f105');
-  const payload = await fetchJson(url, { headers: EM_HEADERS, timeoutMs: 8000 });
-  if (!M.isRecord(payload) || !M.isRecord(payload.data) || !Array.isArray(payload.data.diff)) {
-    throw new UpstreamError('东财涨跌家数响应结构无效');
+  try {
+    const payload = await fetchJson(url, { headers: EM_HEADERS, timeoutMs: 5000 });
+    if (!M.isRecord(payload) || !M.isRecord(payload.data) || !Array.isArray(payload.data.diff)) {
+      throw new UpstreamError('东财涨跌家数响应结构无效');
+    }
+    const diff = payload.data.diff;
+    if (diff.length < 2) throw new UpstreamError('东财涨跌家数返回不完整');
+    let upCount = 0;
+    let downCount = 0;
+    for (const item of diff) {
+      if (!M.isRecord(item)) throw new UpstreamError('东财涨跌家数记录无效');
+      const up = M.toFiniteNumber(item.f104);
+      const down = M.toFiniteNumber(item.f105);
+      if (up === null || down === null || up < 0 || down < 0) throw new UpstreamError('东财涨跌家数字段缺失');
+      upCount += up;
+      downCount += down;
+    }
+    return { upCount, downCount, source: 'eastmoney_ulist' };
+  } catch (emErr) {
+    throw new UpstreamError(`${safeErrorText(clsErr, '财联社涨跌家数失败')}；回退${safeErrorText(emErr, '东财涨跌家数失败')}`);
   }
-  const diff = payload.data.diff;
-  if (diff.length < 2) throw new UpstreamError('东财涨跌家数返回不完整');
-  let upCount = 0;
-  let downCount = 0;
-  for (const item of diff) {
-    if (!M.isRecord(item)) throw new UpstreamError('东财涨跌家数记录无效');
-    const up = M.toFiniteNumber(item.f104);
-    const down = M.toFiniteNumber(item.f105);
-    if (up === null || down === null || up < 0 || down < 0) throw new UpstreamError('东财涨跌家数字段缺失');
-    upCount += up;
-    downCount += down;
+}
+
+/** 调用开盘啦历史接口 `HisHomeDingPan/ZhangTingExpression`，提取昨日炸板表现等汇总指标。 */
+async function fetchKaipanlaZte(date: string): Promise<M.KaipanlaZteSnapshot | null> {
+  if (!M.isValidDateOnly(date)) return null;
+  const url = new URL('https://apphis.longhuvip.com/w1/api/index.php');
+  const body = new URLSearchParams({
+    apiv: 'w38',
+    PhoneOSNew: '2',
+    VerSion: '5.17.0.9',
+    c: 'HisHomeDingPan',
+    a: 'ZhangTingExpression',
+    Day: date,
+  }).toString();
+  const payload = await fetchJson(url, {
+    method: 'POST',
+    headers: KPL_HEADERS,
+    body,
+    timeoutMs: 4500,
+  });
+  return M.parseKaipanlaZtePayload(payload);
+}
+
+type PersistedDailyStatsRow = {
+  trade_date: string;
+  up_count: number | null;
+  down_count: number | null;
+  breadth_source: string | null;
+  prev_zb_perf: number | null;
+  prev_zb_source: string | null;
+};
+
+/** 批量读取 D1 中持久化的历史涨跌家数与昨日炸板表现（忽略表尚未迁移等异常，不阻塞主查询）。 */
+async function loadPersistedDailyStats(
+  env: MarketBindings,
+  dates: readonly string[],
+): Promise<Map<string, PersistedDailyStatsRow>> {
+  const map = new Map<string, PersistedDailyStatsRow>();
+  if (dates.length === 0) return map;
+  try {
+    const placeholders = dates.map(() => '?').join(',');
+    const res = await env.DB.prepare(
+      `SELECT trade_date, up_count, down_count, breadth_source, prev_zb_perf, prev_zb_source
+       FROM daily_market_stats
+       WHERE trade_date IN (${placeholders})`,
+    )
+      .bind(...dates)
+      .all<PersistedDailyStatsRow>();
+    for (const row of res.results) {
+      map.set(row.trade_date, row);
+    }
+  } catch {
+    // 兼容未执行 0003 迁移的旧环境
   }
-  return { upCount, downCount };
+  return map;
+}
+
+/** 写入或更新 D1 中的涨跌家数与昨日炸板表现（单字段为空时不覆盖已有非空值）。 */
+async function savePersistedDailyStats(
+  env: MarketBindings,
+  entries: ReadonlyArray<{
+    tradeDate: string;
+    upCount?: number | null;
+    downCount?: number | null;
+    breadthSource?: string | null;
+    prevZbPerf?: number | null;
+    prevZbSource?: string | null;
+  }>,
+): Promise<void> {
+  if (entries.length === 0) return;
+  const nowMs = Date.now();
+  try {
+    const stmts = entries.map((e) =>
+      env.DB.prepare(
+        `INSERT INTO daily_market_stats (trade_date, up_count, down_count, breadth_source, prev_zb_perf, prev_zb_source, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(trade_date) DO UPDATE SET
+           up_count = COALESCE(excluded.up_count, daily_market_stats.up_count),
+           down_count = COALESCE(excluded.down_count, daily_market_stats.down_count),
+           breadth_source = COALESCE(excluded.breadth_source, daily_market_stats.breadth_source),
+           prev_zb_perf = COALESCE(excluded.prev_zb_perf, daily_market_stats.prev_zb_perf),
+           prev_zb_source = COALESCE(excluded.prev_zb_source, daily_market_stats.prev_zb_source),
+           updated_at = excluded.updated_at`,
+      ).bind(
+        e.tradeDate,
+        e.upCount ?? null,
+        e.downCount ?? null,
+        e.breadthSource ?? null,
+        e.prevZbPerf ?? null,
+        e.prevZbSource ?? null,
+        nowMs,
+      ),
+    );
+    await env.DB.batch(stmts);
+  } catch {
+    // 写入失败不影响本次页面返回
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1346,55 +1470,139 @@ async function loadStatsEnvelope(env: MarketBindings, days: number): Promise<M.M
     for (const kind of ['zt', 'zb', 'dt'] as const) poolRequests.push({ kind, date: d.replace(/-/g, '') });
   }
   for (const d of targetDates) poolRequests.push({ kind: 'prevZt', date: d.replace(/-/g, '') });
-  const poolMap = await fetchPoolsViaStore(env, poolRequests);
+  // 并行加载 D1 已持久化历史（涨跌家数 + 昨日炸板表现）与 DO 池缓存
+  const [poolMap, persistedMap, kvBreadthValues] = await Promise.all([
+    fetchPoolsViaStore(env, poolRequests),
+    loadPersistedDailyStats(env, targetDates),
+    kvBatchGet<unknown>(env, targetDates.filter((d) => d !== latestDate).map((d) => `breadth:v1:${d.replace(/-/g, '')}`)),
+  ]);
 
-  // 上涨/下跌家数：只有最新交易日能从东财 ulist 取得，成功则写入缓存供以后当历史读取。
-  let latestBreadth: Breadth | null = null;
+  const toPersist: Array<{
+    tradeDate: string;
+    upCount?: number | null;
+    downCount?: number | null;
+    breadthSource?: string | null;
+    prevZbPerf?: number | null;
+    prevZbSource?: string | null;
+  }> = [];
+
+  // 上涨/下跌家数：最新交易日优先财联社（回退东财）并永久写入 D1；历史日期优先读 D1（兼容 DO kv）。
+  let latestBreadth: { upCount: number; downCount: number } | null = null;
   try {
-    latestBreadth = await fetchBreadth();
+    const fresh = await fetchBreadth();
+    latestBreadth = { upCount: fresh.upCount, downCount: fresh.downCount };
     await kvPutJson(env, `breadth:v1:${latestDate8}`, latestBreadth, latestDate8 === today8 ? 30 : 12 * 3600);
+    toPersist.push({
+      tradeDate: latestDate,
+      upCount: fresh.upCount,
+      downCount: fresh.downCount,
+      breadthSource: fresh.source,
+    });
   } catch (err) {
-    errors.push(safeErrorText(err, '东财涨跌家数请求失败'));
-    const cached = await kvGetJson<unknown>(env, `breadth:v1:${latestDate8}`);
-    latestBreadth = isBreadth(cached) ? cached : null;
-  }
-  const olderDates = targetDates.filter((d) => d !== latestDate);
-  const olderKeys = olderDates.map((d) => `breadth:v1:${d.replace(/-/g, '')}`);
-  const olderValues = await kvBatchGet<unknown>(env, olderKeys);
-  const olderBreadth = new Map<string, Breadth>();
-  for (const d of olderDates) {
-    const value = olderValues[`breadth:v1:${d.replace(/-/g, '')}`];
-    if (isBreadth(value)) olderBreadth.set(d, value);
+    errors.push(safeErrorText(err, '涨跌家数请求失败'));
+    const fromDb = persistedMap.get(latestDate);
+    if (fromDb && fromDb.up_count !== null && fromDb.down_count !== null) {
+      latestBreadth = { upCount: Number(fromDb.up_count), downCount: Number(fromDb.down_count) };
+    } else {
+      const cached = await kvGetJson<unknown>(env, `breadth:v1:${latestDate8}`);
+      latestBreadth = isBreadth(cached) ? cached : null;
+    }
   }
 
-  // 昨日炸板表现：仅最新交易日可用腾讯报价核验（取前一交易日炸板池代码在最新交易日的涨跌幅）。
-  let prevZbPerf: number | null = null;
-  const prevDate = allDates.length >= 2 ? allDates[allDates.length - 2] : null;
-  if (prevDate) {
-    const prevZb = poolItems<'zb'>(poolMap, 'zb', prevDate.replace(/-/g, ''), errors);
-    if (prevZb && prevZb.length > 0) {
-      const refs: M.SecurityRef[] = [];
-      for (const stock of prevZb) {
-        const p = M.parseSecurityCode(stock.code);
-        if (p.ok) refs.push(p.value);
-      }
-      if (refs.length > 0) {
-        try {
-          const qr = await fetchTencentQuotes(refs);
-          errors.push(...qr.errors);
-          const valid = qr.quotes.filter((q) => q.pct !== null && q.time !== null && M.chinaDateOfIso(q.time) === latestDate);
-          if (valid.length > 0) {
-            prevZbPerf = M.roundTo(valid.reduce((sum, q) => sum + (q.pct as number), 0) / valid.length, 2);
+  const olderBreadth = new Map<string, { upCount: number; downCount: number }>();
+  for (const d of targetDates) {
+    if (d === latestDate) continue;
+    const fromDb = persistedMap.get(d);
+    if (fromDb && fromDb.up_count !== null && fromDb.down_count !== null) {
+      olderBreadth.set(d, { upCount: Number(fromDb.up_count), downCount: Number(fromDb.down_count) });
+      continue;
+    }
+    const fromKv = kvBreadthValues[`breadth:v1:${d.replace(/-/g, '')}`];
+    if (isBreadth(fromKv)) {
+      olderBreadth.set(d, fromKv);
+      toPersist.push({ tradeDate: d, upCount: fromKv.upCount, downCount: fromKv.downCount, breadthSource: 'kv_migrated' });
+    }
+  }
+
+  // 昨日炸板表现：
+  // - 已写入 D1 的历史日期直接复用；
+  // - 缺失的历史日期优先用开盘啦 `ZhangTingExpression`（单次 ~50ms）补齐并永久写入 D1；
+  // - 最新交易日优先用东财昨日炸板池 + 腾讯批量报价核验，失败时回退开盘啦 `ZhangTingExpression`。
+  const prevZbPerfByDate = new Map<string, number>();
+  let usedKplPrevZb = false;
+  const kplMissingDates: string[] = [];
+  for (const d of targetDates) {
+    if (d === latestDate) continue;
+    const fromDb = persistedMap.get(d);
+    if (fromDb && fromDb.prev_zb_perf !== null && Number.isFinite(Number(fromDb.prev_zb_perf))) {
+      prevZbPerfByDate.set(d, Number(fromDb.prev_zb_perf));
+      if (fromDb.prev_zb_source === 'kpl_zte') usedKplPrevZb = true;
+    } else {
+      kplMissingDates.push(d);
+    }
+  }
+
+  const prevZbLatestTask = async (): Promise<void> => {
+    const prevDate = allDates.length >= 2 ? allDates[allDates.length - 2] : null;
+    if (prevDate) {
+      const prevZb = poolItems<'zb'>(poolMap, 'zb', prevDate.replace(/-/g, ''), errors);
+      if (prevZb && prevZb.length > 0) {
+        const refs: M.SecurityRef[] = [];
+        for (const stock of prevZb) {
+          const p = M.parseSecurityCode(stock.code);
+          if (p.ok) refs.push(p.value);
+        }
+        if (refs.length > 0) {
+          try {
+            const qr = await fetchTencentQuotes(refs);
+            errors.push(...qr.errors);
+            const valid = qr.quotes.filter((q) => q.pct !== null && q.time !== null && M.chinaDateOfIso(q.time) === latestDate);
+            if (valid.length > 0) {
+              const avg = M.roundTo(valid.reduce((sum, q) => sum + (q.pct as number), 0) / valid.length, 2);
+              prevZbPerfByDate.set(latestDate, avg);
+              toPersist.push({ tradeDate: latestDate, prevZbPerf: avg, prevZbSource: 'em_qq_quote' });
+            }
+            if (valid.length < prevZb.length) {
+              errors.push(`昨日炸板表现仅核验 ${valid.length}/${prevZb.length} 只（缺少最新交易日有效报价），其余不计入均值`);
+            }
+          } catch (err) {
+            errors.push(safeErrorText(err, '腾讯报价请求失败，尝试使用开盘啦回退'));
           }
-          if (valid.length < prevZb.length) {
-            errors.push(`昨日炸板表现仅核验 ${valid.length}/${prevZb.length} 只（缺少最新交易日有效报价），其余不计入均值`);
-          }
-        } catch (err) {
-          errors.push(safeErrorText(err, '腾讯报价请求失败，昨日炸板表现为 null'));
         }
       }
     }
-  }
+    if (!prevZbPerfByDate.has(latestDate)) {
+      try {
+        const zte = await fetchKaipanlaZte(latestDate);
+        if (zte && zte.prevZbPerf !== null) {
+          prevZbPerfByDate.set(latestDate, zte.prevZbPerf);
+          usedKplPrevZb = true;
+          toPersist.push({ tradeDate: latestDate, prevZbPerf: zte.prevZbPerf, prevZbSource: 'kpl_zte' });
+        }
+      } catch {
+        // 保持 null，不补零
+      }
+    }
+  };
+
+  const kplBackfillTask = async (): Promise<void> => {
+    if (kplMissingDates.length === 0) return;
+    await mapLimit(kplMissingDates, 4, async (d) => {
+      try {
+        const zte = await fetchKaipanlaZte(d);
+        if (zte && zte.prevZbPerf !== null) {
+          prevZbPerfByDate.set(d, zte.prevZbPerf);
+          usedKplPrevZb = true;
+          toPersist.push({ tradeDate: d, prevZbPerf: zte.prevZbPerf, prevZbSource: 'kpl_zte' });
+        }
+      } catch {
+        // 单个历史日失败保持 null，不阻塞其它日期
+      }
+    });
+  };
+
+  await Promise.all([prevZbLatestTask(), kplBackfillTask()]);
+  await savePersistedDailyStats(env, toPersist);
 
   const inputs: M.StatsDayInput[] = allDates.map((date) => {
     const date8 = date.replace(/-/g, '');
@@ -1410,7 +1618,7 @@ async function loadStatsEnvelope(env: MarketBindings, days: number): Promise<M.M
       dt,
       prevZt,
       amountYi: amounts.get(date) ?? null,
-      prevZbPerf: date === latestDate ? prevZbPerf : null,
+      prevZbPerf: prevZbPerfByDate.get(date) ?? null,
       upCount: breadth?.upCount ?? null,
       downCount: breadth?.downCount ?? null,
     };
@@ -1423,11 +1631,14 @@ async function loadStatsEnvelope(env: MarketBindings, days: number): Promise<M.M
   }
 
   const notes: string[] = [];
+  if (usedKplPrevZb) {
+    notes.push('历史「昨日炸板表现%」来自开盘啦 ZhangTingExpression（与东财非 ST 池可能有 ±0.1% 口径差异），已持久化至 D1');
+  }
   if (rows.some((r) => r.upCount === null || r.downCount === null)) {
-    notes.push('上涨/下跌家数仅最新交易日可从东财取得并写入共享缓存；其余日期为 null');
+    notes.push('上涨/下跌家数最新交易日取自财联社（失败回退东财）并永久存入 D1；更早未采集的日期保持为 —');
   }
   if (rows.some((r) => r.prevZbPerf === null)) {
-    notes.push('昨日炸板表现（prevZbPerf）仅最新交易日通过腾讯报价核验；其余日期为 null');
+    notes.push('部分日期的昨日炸板表现（prevZbPerf）上游未返回，保持为 —');
   }
   if (rows.some((r) => r.ztCount === null || r.zbCount === null || r.dtCount === null)) {
     notes.push('部分日期的东财池未取到，对应指标为 null，原因见 meta.errors');
@@ -1472,7 +1683,9 @@ async function handleStats(c: MarketContext, forceCsv: boolean): Promise<Respons
       if (format !== 'json' && format !== 'csv') return badRequest('format 仅支持 json 或 csv');
       csv = csv || format === 'csv';
     }
-    const envelope = await loadStatsEnvelope(c.env, days);
+    // 给统计整包加 45s 共享缓存，避免切换页签与 60s 轮询反复触发 40+ 次上游请求
+    const cacheKey = `stats:v2:${days}`;
+    const envelope = await withCache<M.StatsData>(c.env, cacheKey, 45, () => loadStatsEnvelope(c.env, days));
     if (envelope.data === null) return jsonResponse(502, null, envelope.meta);
     if (csv) {
       const body = M.statsToCsv(envelope.data.rows);

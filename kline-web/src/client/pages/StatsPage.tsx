@@ -34,6 +34,9 @@ export function StatsPage() {
   );
 
   const raw = live.data?.data;
+  const statsObj = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as { notes?: unknown[] }) : null;
+  const notes = Array.isArray(statsObj?.notes) ? statsObj!.notes.map(String).filter(Boolean) : [];
+  const metaErrors = Array.isArray(live.data?.meta?.errors) ? live.data!.meta!.errors.map(String).filter(Boolean) : [];
   const table = useMemo(() => extractTable(raw), [raw]);
   const hasTable = table.columns.length > 0 && table.rows.length > 0;
 
@@ -128,9 +131,15 @@ export function StatsPage() {
       ) : (
         <>
           <CompactDynamicTable table={table} maxHeightClass="max-h-[72vh]" />
-          <p className="text-[11px] text-terminal-muted">
-            口径：非 ST 去重；成交额单位亿元；上游缺失历史字段标示为 “—” 不补零。CSV 导出含 UTF-8 BOM 及公式注入转义。
-          </p>
+          <div className="space-y-1 text-[11px] text-terminal-muted">
+            <p>
+              口径：非 ST 去重；成交额单位亿元；上游缺失历史字段标示为 “—” 不补零。CSV 导出含 UTF-8 BOM 及公式注入转义。
+            </p>
+            {notes.length > 0 ? <p>说明：{notes.join('；')}</p> : null}
+            {metaErrors.length > 0 ? (
+              <p className="text-gold">数据源提示：{metaErrors.slice(0, 3).join('；')}{metaErrors.length > 3 ? ` 等 ${metaErrors.length} 项` : ''}</p>
+            ) : null}
+          </div>
         </>
       )}
     </div>
