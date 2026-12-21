@@ -92,6 +92,14 @@ function StockChip({
   );
 }
 
+function memberSourceLabel(source?: string | null): string | null {
+  if (source === 'em_exact') return '东财精确成分';
+  if (source === 'em_overlap') return '东财重合映射成分';
+  if (source === 'kpl_core') return '开盘啦核心股池';
+  if (source === 'zt_only') return '仅当日涨停股';
+  return null;
+}
+
 function ThemeDetailCard({
   item,
   onOpenTrajectory,
@@ -107,8 +115,10 @@ function ThemeDetailCard({
           <span className="text-[14px] font-semibold text-terminal-text">{item.themeName}</span>
           <Badge tone={badge.tone}>{badge.label}</Badge>
           <Badge tone={item.isStartDay ? 'up' : 'neutral'}>启动第 {item.dayIndex} 天</Badge>
+          {item.kplStrength ? <Badge tone="gold">KPL强度 {item.kplStrength}</Badge> : null}
           <span className="num text-[11px] text-terminal-muted">
             第 {item.cycleNo} 轮 · 启动日 {item.startDate} · 成分 {item.membersCount} 只
+            {memberSourceLabel(item.memberSource) ? `（${memberSourceLabel(item.memberSource)}）` : ''}
             {!item.membersComplete ? '（分页截断）' : ''}
           </span>
         </div>
@@ -426,7 +436,17 @@ export function DailyReviewPage() {
         <div className="flex flex-wrap items-center gap-2">
           <Flame size={15} className="text-up" />
           <h2 className="text-[14px] font-semibold text-terminal-text">盘后板块复盘与周期跟踪</h2>
-          <Badge tone="up">启动阈值：涨停 &gt; 8 家</Badge>
+          <Badge tone="up">涨停 &gt; 8 家 · Top {report?.summary.maxNewThemesPerDay ?? 5}</Badge>
+          {report?.summary.attributionSource ? (
+            <Badge tone={report.summary.attributionSource === 'kpl_his' ? 'accent' : 'gold'}>
+              {report.summary.attributionSource === 'kpl_his'
+                ? '开盘啦主归因'
+                : report.summary.attributionSource === 'em_f10_kpl_rank'
+                  ? '强弱榜 + 东财收紧兜底'
+                  : '东财收紧兜底'}
+            </Badge>
+          ) : null}
+          <Badge tone="neutral">兜底成分 ≤ {report?.summary.maxConstituents ?? 250} 只</Badge>
           <Badge tone="gold">每个交易日 15:15 自动生成</Badge>
           {report?.fetchedAt ? (
             <span className="num text-[11px] text-terminal-muted">更新于 {fmtDateTime(report.fetchedAt)}</span>
@@ -557,7 +577,9 @@ export function DailyReviewPage() {
               <div className="num text-[18px] font-bold tone-down mt-0.5">{report.summary.fadedTodayCount}</div>
             </div>
             <div className="rounded border border-terminal-border bg-terminal-panel p-2.5">
-              <div className="text-[11px] text-terminal-muted">F10 概念覆盖</div>
+              <div className="text-[11px] text-terminal-muted">
+                {report.summary.attributionSource === 'kpl_his' ? '开盘啦归因覆盖' : 'F10 概念覆盖'}
+              </div>
               <div className="num text-[14px] font-semibold text-terminal-text mt-0.5">
                 {report.summary.conceptCoveredZt}/{report.summary.conceptTotalZt}
                 {report.summary.conceptTruncated ? ' (截断)' : ''}
@@ -565,13 +587,47 @@ export function DailyReviewPage() {
             </div>
           </div>
 
+          {/* 开盘啦强弱榜参考 & 宽泛板块过滤透明度 */}
+          {(report.summary.kplTopPlates && report.summary.kplTopPlates.length > 0) ||
+          (report.summary.filteredBroadThemes && report.summary.filteredBroadThemes.length > 0) ? (
+            <div className="rounded border border-terminal-border bg-terminal-panel px-3 py-2.5 space-y-1.5 text-[11px]">
+              {report.summary.kplTopPlates && report.summary.kplTopPlates.length > 0 ? (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-terminal-muted shrink-0">开盘啦强弱榜参考（不等同涨停启动）：</span>
+                  {report.summary.kplTopPlates.slice(0, 6).map((p) => (
+                    <span
+                      key={p.plateId}
+                      className="inline-flex items-center gap-1 rounded border border-terminal-border bg-terminal-panel-2 px-1.5 py-0.5 num"
+                    >
+                      <span className="text-terminal-text font-medium">{p.name}</span>
+                      <span className="text-gold">{p.strength}</span>
+                      {p.pct !== null ? (
+                        <span className={toneClass(p.pct)}>{fmtPct(p.pct, 2, true)}</span>
+                      ) : null}
+                    </span>
+                  ))}
+                </div>
+              ) : null}
+              {report.summary.filteredBroadThemes && report.summary.filteredBroadThemes.length > 0 ? (
+                <div className="text-terminal-muted">
+                  已自动过滤宽泛/噪声板块（{report.summary.filteredBroadThemes.length} 个）：
+                  {report.summary.filteredBroadThemes
+                    .slice(0, 8)
+                    .map((f) => `${f.themeName}(${f.rawZtCount}板${f.memberTotalCount ? `/${f.memberTotalCount}只` : ''})`)
+                    .join('、')}
+                  {report.summary.filteredBroadThemes.length > 8 ? ' 等' : ''}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
           {/* 视图切换 + 今日发酵概览表 */}
           <div className="rounded border border-terminal-border bg-terminal-panel overflow-hidden">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-terminal-border bg-terminal-panel-2/60 px-3 py-2">
               <div className="flex items-center gap-2">
                 <TrendingUp size={14} className="text-up" />
                 <span className="text-[13px] font-semibold text-terminal-text">
-                  今日最发酵板块（涨停 &gt; 8 家）
+                  今日最发酵板块（涨停 &gt; 8 家，Top {report.summary.maxNewThemesPerDay ?? 5}）
                 </span>
                 <span className="text-[11px] text-terminal-muted">
                   共 {sortedSummaryRows.length} 个

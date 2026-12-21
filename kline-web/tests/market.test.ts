@@ -24,6 +24,9 @@ import {
   findThemeCandidates,
   evaluateThemeHistory,
   parseClsBreadthPayload,
+  parseKaipanlaDaBanListPayload,
+  parseKaipanlaPlateStockListPayload,
+  parseKaipanlaZhiShuRankingPayload,
   parseKaipanlaZtePayload,
   statsToCsv,
   type StatsDayInput,
@@ -353,6 +356,44 @@ describe('财联社涨跌家数与开盘啦历史张停表现解析', () => {
     expect(parseKaipanlaZtePayload({ errcode: '1020', errmsg: '参数出错' })).toBeNull();
     expect(parseKaipanlaZtePayload({ list: [['longhuvip.com', 'longhuvip.com']] })).toBeNull();
     expect(parseKaipanlaZtePayload({ errcode: '0', info: [1, 2, 3] })).toBeNull();
+  });
+
+  it('解析开盘啦强弱榜、历史涨停主板块与核心股池，并拦截假数据与 errcode', () => {
+    const rank = parseKaipanlaZhiShuRankingPayload({
+      errcode: '0',
+      list: [['801115', '海南', 5026, 2.431], ['801001', '芯片', 4483, -1.064]],
+    });
+    expect(rank).toEqual([
+      { plateId: '801115', name: '海南', strength: 5026, pct: 2.43 },
+      { plateId: '801001', name: '芯片', strength: 4483, pct: -1.06 },
+    ]);
+    expect(parseKaipanlaZhiShuRankingPayload({ errcode: '1020', list: [] })).toBeNull();
+    expect(parseKaipanlaZhiShuRankingPayload({ errcode: '0', list: [['longhuvip.com', 'longhuvip.com', 0, 0]] })).toBeNull();
+
+    const dabanRow = new Array(28).fill('');
+    dabanRow[0] = '000503';
+    dabanRow[1] = '国新健康';
+    dabanRow[9] = '2连板';
+    dabanRow[10] = 2;
+    dabanRow[11] = '免税、海南';
+    dabanRow[16] = '海南';
+    dabanRow[26] = '801115';
+    const daban = parseKaipanlaDaBanListPayload({ errcode: '0', list: [dabanRow] });
+    expect(daban.ok).toBe(true);
+    expect(daban.items[0]).toEqual({
+      code6: '000503',
+      name: '国新健康',
+      plateName: '海南',
+      plateId: '801115',
+      reasonTags: ['免税', '海南'],
+      boardsText: '2连板',
+      boards: 2,
+    });
+    expect(parseKaipanlaDaBanListPayload({ errcode: '1020', list: [] })).toEqual({ items: [], ok: false });
+    expect(parseKaipanlaDaBanListPayload({ errcode: '0', list: [['longhuvip.com']] })).toEqual({ items: [], ok: false });
+
+    const core = parseKaipanlaPlateStockListPayload({ errcode: '0', list: [['000503', '国新健康'], ['000503', '国新健康']] });
+    expect(core).toEqual([{ code6: '000503', name: '国新健康' }]);
   });
 });
 

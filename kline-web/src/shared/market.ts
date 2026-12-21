@@ -1397,6 +1397,99 @@ export function parseKaipanlaZtePayload(payload: unknown): KaipanlaZteSnapshot |
   };
 }
 
+/** 开盘啦板块强度榜项（`ZhiShuRanking/RealRankingInfo`）。 */
+export type KaipanlaPlateRankItem = {
+  plateId: string;
+  name: string;
+  strength: number;
+  pct: number | null;
+};
+
+/**
+ * 解析开盘啦 `ZhiShuRanking/RealRankingInfo` 强弱榜响应。
+ * 拦截 `"longhuvip.com"` 风控占位假数据与非 0 `errcode`。
+ */
+export function parseKaipanlaZhiShuRankingPayload(payload: unknown): KaipanlaPlateRankItem[] | null {
+  if (!isRecord(payload)) return null;
+  if (payload.errcode !== undefined && String(payload.errcode) !== '0') return null;
+  if (!Array.isArray(payload.list)) return null;
+  if (payload.list.length > 0 && JSON.stringify(payload.list[0]).includes('longhuvip.com')) return null;
+  const items: KaipanlaPlateRankItem[] = [];
+  for (const row of payload.list) {
+    if (!Array.isArray(row) || row.length < 4) continue;
+    const plateId = String(row[0] ?? '').trim();
+    const name = String(row[1] ?? '').trim();
+    const strength = toFiniteNumber(row[2]);
+    const pct = toFiniteNumber(row[3]);
+    if (!plateId || !name || name.includes('longhuvip.com') || strength === null) continue;
+    items.push({ plateId, name, strength, pct: pct === null ? null : roundTo(pct, 2) });
+  }
+  return items;
+}
+
+/** 开盘啦历史涨停明细项（`HisHomeDingPan/HisDaBanList`，每只股票归属单一主板块）。 */
+export type KaipanlaDaBanItem = {
+  code6: string;
+  name: string;
+  plateName: string;
+  plateId: string;
+  reasonTags: string[];
+  boardsText: string;
+  boards: number | null;
+};
+
+/**
+ * 解析开盘啦 `HisHomeDingPan/HisDaBanList`（`PidType=1` 涨停池）响应。
+ * 显式拦截 `"longhuvip.com"` 风控占位假数据与非 0 `errcode`（如当日未归档的 `1020`）。
+ */
+export function parseKaipanlaDaBanListPayload(payload: unknown): { items: KaipanlaDaBanItem[]; ok: boolean } {
+  if (!isRecord(payload)) return { items: [], ok: false };
+  if (payload.errcode !== undefined && String(payload.errcode) !== '0') return { items: [], ok: false };
+  if (!Array.isArray(payload.list)) return { items: [], ok: false };
+  if (payload.list.length > 0 && JSON.stringify(payload.list[0]).includes('longhuvip.com')) {
+    return { items: [], ok: false };
+  }
+  const items: KaipanlaDaBanItem[] = [];
+  for (const row of payload.list) {
+    if (!Array.isArray(row) || row.length < 17) continue;
+    const code6 = String(row[0] ?? '').trim();
+    const name = String(row[1] ?? '').trim();
+    if (!/^\d{6}$/.test(code6) || !name || name.includes('longhuvip.com')) continue;
+    const plateName = String(row[16] ?? '').trim();
+    const plateId = row.length > 26 ? String(row[26] ?? '').trim() : '';
+    const boardsText = row.length > 9 ? String(row[9] ?? '').trim() : '';
+    const boards = row.length > 10 ? toFiniteNumber(row[10]) : null;
+    const reasonRaw = row.length > 11 ? String(row[11] ?? '') : '';
+    const reasonTags = reasonRaw
+      .split(/[、,，+]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    items.push({ code6, name, plateName, plateId, reasonTags, boardsText, boards });
+  }
+  return { items, ok: true };
+}
+
+/**
+ * 解析开盘啦 `ZhiShuRanking/ZhiShuStockList_W8` 板块核心股池。
+ */
+export function parseKaipanlaPlateStockListPayload(payload: unknown): Array<{ code6: string; name: string }> | null {
+  if (!isRecord(payload)) return null;
+  if (payload.errcode !== undefined && String(payload.errcode) !== '0') return null;
+  if (!Array.isArray(payload.list)) return null;
+  if (payload.list.length > 0 && JSON.stringify(payload.list[0]).includes('longhuvip.com')) return null;
+  const items: Array<{ code6: string; name: string }> = [];
+  const seen = new Set<string>();
+  for (const row of payload.list) {
+    if (!Array.isArray(row) || row.length < 2) continue;
+    const code6 = String(row[0] ?? '').trim();
+    const name = String(row[1] ?? '').trim();
+    if (!/^\d{6}$/.test(code6) || !name || name.includes('longhuvip.com') || seen.has(code6)) continue;
+    seen.add(code6);
+    items.push({ code6, name });
+  }
+  return items;
+}
+
 /**
  * 解析财联社 `x-quote.cls.cn/quote/index/home` 的全市场涨跌分布。
  * 只接受 `code === 200` 且含非负整数 rise_num/fall_num 的真实响应。

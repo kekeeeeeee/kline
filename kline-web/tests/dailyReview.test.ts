@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
   aggregateFermentedThemes,
+  aggregateKplPrimaryThemes,
+  aggregateTightenedEmThemes,
   buildThemeDailyReview,
   computeCycleDayIndex,
   dailyReviewToCsv,
   evaluateThemeFade,
   isStrictUnopenedYizi,
+  pickBestEmOverlapBoard,
   pickThemeHeightLeader,
   renderDailyReviewMarkdown,
   resolveMemberBaseline,
@@ -282,5 +285,66 @@ describe('启动日专项、周期跟踪与退潮判定', () => {
     const csv = dailyReviewToCsv([review]);
     expect(csv.startsWith('\uFEFF')).toBe(true);
     expect(csv).toContain("'=恶意公式(2板)");
+  });
+});
+
+describe('方案 C：开盘啦主板块归因与收紧东财 F10 兜底', () => {
+  it('开盘啦主板块归因按单股唯一归属、过滤宽泛/ST标签并结合强度排序', () => {
+    const ztPool = Array.from({ length: 10 }, (_, i) =>
+      makeZt({ code: `0000${String(i + 1).padStart(2, '0')}.SZ`, name: `股票${i + 1}` }),
+    );
+    const kplItems = ztPool.map((s, i) => ({
+      code6: s.code.slice(0, 6),
+      name: s.name,
+      plateName: i < 9 ? '海南' : '人工智能',
+      plateId: i < 9 ? '801115' : '801085',
+      reasonTags: [],
+      boardsText: '首板',
+      boards: 1,
+    }));
+    const res = aggregateKplPrimaryThemes(ztPool, kplItems, [{ plateId: '801115', name: '海南', strength: 5026, pct: 2.43 }]);
+    expect(res.candidates.map((c) => c.themeName)).toEqual(['海南']);
+    expect(res.candidates[0].ztCount).toBe(9);
+    expect(res.candidates[0].kplStrength).toBe(5026);
+    expect(res.coveredZt).toBe(10);
+  });
+
+  it('东财兜底执行黑名单、成分<=250上限与单股主归因去重', () => {
+    const ztPool = Array.from({ length: 10 }, (_, i) =>
+      makeZt({ code: `0001${String(i + 1).padStart(2, '0')}.SZ`, name: `票${i + 1}` }),
+    );
+    const conceptsByCode: Record<string, string[]> = {};
+    for (const s of ztPool) {
+      // 每只股票同时挂：宽泛黑名单“央国企改革”、超250只“AI应用”、窄概念“量子科技”(91)和“网络安全”(127)
+      conceptsByCode[s.code.slice(0, 6)] = ['央国企改革', 'AI应用', '量子科技', '网络安全'];
+    }
+    const totalCountByBoard = {
+      央国企改革: 1449,
+      AI应用: 312,
+      量子科技: 91,
+      网络安全: 127,
+    };
+    const res = aggregateTightenedEmThemes({
+      ztPool,
+      conceptsByCode,
+      totalCountByBoard,
+      kplRankings: [{ plateId: '801848', name: '财税数字化', strength: 2060, pct: 6.2 }],
+    });
+    // 单股主归因：全部 10 只只计入密度更高/成分更小的「量子科技」，不会同时刷出「网络安全」
+    expect(res.candidates.map((c) => [c.themeName, c.ztCount])).toEqual([['量子科技', 10]]);
+    expect(res.attributionSource).toBe('em_f10_kpl_rank');
+    expect(res.filteredBroadThemes.map((f) => f.themeName)).toEqual(['央国企改革', 'AI应用']);
+  });
+
+  it('开盘啦主板块按涨停股重合度映射东财 F10 细分成分名', () => {
+    const ztCodes = ['000503', '000572', '000735', '000793'];
+    const conceptsByCode = {
+      '000503': ['海南自贸', '免税概念'],
+      '000572': ['海南自贸'],
+      '000735': ['海南自贸'],
+      '000793': ['免税概念'],
+    };
+    const best = pickBestEmOverlapBoard(ztCodes, conceptsByCode, { 海南自贸: 56, 免税概念: 40 });
+    expect(best).toEqual({ boardName: '海南自贸', overlap: 3, totalCount: 56 });
   });
 });

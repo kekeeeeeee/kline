@@ -20,6 +20,8 @@ import {
   roundTo,
   type DtPoolStock,
   type Exchange,
+  type KaipanlaDaBanItem,
+  type KaipanlaPlateRankItem,
   type KlineBar,
   type TencentQuote,
   type ZbPoolStock,
@@ -45,7 +47,90 @@ export const REVIEW_THRESHOLDS = {
   fadeLeaderDrop20cmPct: -10,
   /** 龙头大跌阈值：北交所 30cm（%）。 */
   fadeLeaderDrop30cmPct: -12,
+  /** 东财 F10 兜底板块总成分上限（含边界，<= 250 只）。 */
+  maxEmConstituents: 250,
+  /** 单日新启动板块上限（Top 5）。 */
+  maxNewStartThemesPerDay: 5,
+  /** 今日最发酵板块展示上限（Top 5）。 */
+  maxFermentedDisplay: 5,
+  /** 东财兜底查成分数前的最小原始涨停数。 */
+  minEmRawZtForSizeCheck: 5,
+  /** 东财兜底单轮最多查询成分数的候选板块数。 */
+  maxSizeChecks: 25,
 } as const;
+
+/**
+ * 复盘专用宽泛母概念/地域/大厂标签黑名单（与竞价页 `AUCTION_NOISE_BOARDS` 解耦）。
+ */
+export const REVIEW_BROAD_BOARDS: ReadonlySet<string> = new Set([
+  '央国企改革',
+  '国企改革',
+  '人工智能',
+  '华为概念',
+  '华为鲲鹏',
+  '华为欧拉',
+  '百度概念',
+  '腾讯概念',
+  '阿里概念',
+  '阿里巴巴',
+  '字节跳动',
+  '深圳特区',
+  '上海自贸',
+  '广东自贸',
+  '粤港澳',
+  '粤港澳大湾区',
+  '一带一路',
+  '西部大开发',
+  '雄安新区',
+  '长三角',
+  '京津冀',
+  '中字头',
+  '专精特新',
+  '独角兽',
+  '壳资源',
+  '物联网',
+  '大数据',
+  '云计算',
+  '智慧城市',
+  '新能源车',
+  '新能源汽车',
+  '电池技术',
+  '创投',
+  '融资融券',
+  '深股通',
+  '沪股通',
+  'MSCI中国',
+  '富时罗素',
+  '标准普尔',
+  '军民融合',
+  '新材料',
+]);
+
+export type AttributionSource = 'kpl_his' | 'em_f10_kpl_rank' | 'em_f10_tight';
+export type MemberSourceKind = 'em_exact' | 'em_overlap' | 'kpl_core' | 'zt_only';
+
+export type KplPlateRankRef = {
+  plateId: string;
+  name: string;
+  strength: number;
+  pct: number | null;
+};
+
+export type FilteredBroadTheme = {
+  themeName: string;
+  rawZtCount: number;
+  memberTotalCount: number | null;
+  reason: string;
+};
+
+export type ThemeAttributionMeta = {
+  source: AttributionSource;
+  plateId?: string | null;
+  kplStrength?: number | null;
+  memberTotalCount?: number | null;
+  rawZtCount?: number | null;
+  memberSource?: MemberSourceKind | null;
+};
 
 /* ------------------------------------------------------------------ */
 /* 核心类型定义                                                         */
@@ -171,8 +256,13 @@ export type ThemeDailyReviewItem = {
   /** 退潮原因（仅 status === 'faded' 时非空）。 */
   fadeReason: string | null;
   notes: string[];
+  /** 归因元信息（可选，兼容历史 D1 记录）。 */
+  attributionSource?: AttributionSource;
+  kplStrength?: number | null;
+  memberTotalCount?: number | null;
+  rawZtCount?: number | null;
+  memberSource?: MemberSourceKind | null;
 };
-
 export type ThemeCycleSummary = {
   id: string;
   themeName: string;
@@ -202,10 +292,18 @@ export type DailyReviewSummary = {
   activeTrackedCount: number;
   /** 今日确认退潮的板块数。 */
   fadedTodayCount: number;
-  /** F10 精准概念对当日涨停股的覆盖情况。 */
+  /** F10 精准概念或开盘啦主板块对当日涨停股的覆盖情况。 */
   conceptCoveredZt: number;
   conceptTotalZt: number;
   conceptTruncated: boolean;
+  /** 归因方式与收紧口径元数据（向后兼容历史记录）。 */
+  attributionSource?: AttributionSource;
+  attributionLabel?: string;
+  kplTopPlates?: KplPlateRankRef[];
+  filteredBroadThemes?: FilteredBroadTheme[];
+  maxNewThemesPerDay?: number;
+  maxConstituents?: number;
+  themeMetaByCycle?: Record<string, ThemeAttributionMeta>;
 };
 
 export type DailyReviewReportData = {
@@ -309,7 +407,34 @@ export type FermentedThemeCandidate = {
   themeName: string;
   ztCount: number;
   ztStocks: ZtPoolStock[];
+  plateId?: string | null;
+  kplStrength?: number | null;
+  memberTotalCount?: number | null;
+  rawZtCount?: number | null;
+  attributionSource?: AttributionSource;
 };
+
+function normalizeThemeKey(name: string): string {
+  return name.trim().replace(/概念$/, '');
+}
+
+function isBroadOrNoiseBoard(name: string): boolean {
+  const trimmed = name.trim();
+  if (!trimmed) return true;
+  if (trimmed === '无' || trimmed === '其他' || trimmed === 'ST板块' || trimmed === '未知') return true;
+  return AUCTION_NOISE_BOARDS.has(trimmed) || REVIEW_BROAD_BOARDS.has(trimmed);
+}
+
+function buildKplStrengthLookup(kplRankings: readonly KaipanlaPlateRankItem[]): Map<string, KaipanlaPlateRankItem> {
+  const byKey = new Map<string, KaipanlaPlateRankItem>();
+  for (const item of kplRankings) {
+    const exact = item.name.trim();
+    const norm = normalizeThemeKey(exact);
+    if (exact && !byKey.has(exact)) byKey.set(exact, item);
+    if (norm && !byKey.has(norm)) byKey.set(norm, item);
+  }
+  return byKey;
+}
 
 export function aggregateFermentedThemes(
   ztPool: readonly ZtPoolStock[],
@@ -340,6 +465,277 @@ export function aggregateFermentedThemes(
       ztStocks: [...bucket.values()],
     }))
     .sort((a, b) => b.ztCount - a.ztCount || (a.themeName < b.themeName ? -1 : 1));
+}
+
+/**
+ * 方案 C 主路径：按开盘啦 `HisDaBanList` 单一主板块 `row[16]` 归因（零一票多挂）。
+ */
+export function aggregateKplPrimaryThemes(
+  ztPool: readonly ZtPoolStock[],
+  kplItems: readonly KaipanlaDaBanItem[],
+  kplRankings: readonly KaipanlaPlateRankItem[] = [],
+  minZtExclusive: number = REVIEW_THRESHOLDS.startZtExclusive,
+): {
+  candidates: FermentedThemeCandidate[];
+  coveredZt: number;
+  filteredBroadThemes: FilteredBroadTheme[];
+} {
+  const cleaned = cleanPool(ztPool);
+  const kplByCode6 = new Map<string, KaipanlaDaBanItem>();
+  for (const item of kplItems) {
+    if (item.code6 && !kplByCode6.has(item.code6)) kplByCode6.set(item.code6, item);
+  }
+  const rankLookup = buildKplStrengthLookup(kplRankings);
+  const groups = new Map<string, { plateId: string; stocks: Map<string, ZtPoolStock> }>();
+  const filteredRaw = new Map<string, number>();
+  let coveredZt = 0;
+
+  for (const stock of cleaned) {
+    const c6 = code6Of(stock.code);
+    const hit = kplByCode6.get(c6);
+    if (!hit) continue;
+    const plateName = hit.plateName.trim();
+    if (!plateName) continue;
+    coveredZt++;
+    if (isBroadOrNoiseBoard(plateName)) {
+      filteredRaw.set(plateName, (filteredRaw.get(plateName) ?? 0) + 1);
+      continue;
+    }
+    let bucket = groups.get(plateName);
+    if (!bucket) {
+      bucket = { plateId: hit.plateId, stocks: new Map<string, ZtPoolStock>() };
+      groups.set(plateName, bucket);
+    } else if (!bucket.plateId && hit.plateId) {
+      bucket.plateId = hit.plateId;
+    }
+    bucket.stocks.set(stock.code, stock);
+  }
+
+  const filteredBroadThemes: FilteredBroadTheme[] = [...filteredRaw.entries()]
+    .map(([themeName, rawZtCount]) => ({
+      themeName,
+      rawZtCount,
+      memberTotalCount: null,
+      reason: '宽泛/噪声标签',
+    }))
+    .sort((a, b) => b.rawZtCount - a.rawZtCount || (a.themeName < b.themeName ? -1 : 1));
+
+  const candidates: FermentedThemeCandidate[] = [...groups.entries()]
+    .filter(([, g]) => g.stocks.size > minZtExclusive)
+    .map(([themeName, g]) => {
+      const rankHit = rankLookup.get(themeName) ?? rankLookup.get(normalizeThemeKey(themeName)) ?? null;
+      return {
+        themeName,
+        ztCount: g.stocks.size,
+        ztStocks: [...g.stocks.values()],
+        plateId: g.plateId || rankHit?.plateId || null,
+        kplStrength: rankHit?.strength ?? null,
+        memberTotalCount: null,
+        rawZtCount: g.stocks.size,
+        attributionSource: 'kpl_his' as const,
+      };
+    })
+    .sort(
+      (a, b) =>
+        b.ztCount - a.ztCount ||
+        (b.kplStrength ?? -1) - (a.kplStrength ?? -1) ||
+        (a.themeName < b.themeName ? -1 : 1),
+    );
+
+  return { candidates, coveredZt, filteredBroadThemes };
+}
+
+/**
+ * 方案 C 兜底路径：东财 F10 收紧归因（宽泛黑名单 + 总成分 <= 250 + 单股主归因去重）。
+ */
+export function aggregateTightenedEmThemes(input: {
+  ztPool: readonly ZtPoolStock[];
+  conceptsByCode: Readonly<Record<string, readonly string[]>>;
+  totalCountByBoard: Readonly<Record<string, number | null | undefined>>;
+  kplRankings?: readonly KaipanlaPlateRankItem[];
+  minZtExclusive?: number;
+  maxConstituents?: number;
+}): {
+  candidates: FermentedThemeCandidate[];
+  attributionSource: AttributionSource;
+  filteredBroadThemes: FilteredBroadTheme[];
+  coveredZt: number;
+} {
+  const minZtExclusive = input.minZtExclusive ?? REVIEW_THRESHOLDS.startZtExclusive;
+  const maxConstituents = input.maxConstituents ?? REVIEW_THRESHOLDS.maxEmConstituents;
+  const kplRankings = input.kplRankings ?? [];
+  const rankLookup = buildKplStrengthLookup(kplRankings);
+  const cleaned = cleanPool(input.ztPool);
+
+  const rawBoardStocks = new Map<string, Set<string>>();
+  let coveredZt = 0;
+  for (const stock of cleaned) {
+    const c6 = code6Of(stock.code);
+    const rawList = input.conceptsByCode[c6] ?? [];
+    if (rawList.length > 0) coveredZt++;
+    for (const raw of rawList) {
+      const name = raw.trim();
+      if (!name) continue;
+      let set = rawBoardStocks.get(name);
+      if (!set) {
+        set = new Set<string>();
+        rawBoardStocks.set(name, set);
+      }
+      set.add(stock.code);
+    }
+  }
+
+  const eligibleRawCount = new Map<string, number>();
+  const filteredBroadThemes: FilteredBroadTheme[] = [];
+
+  for (const [board, stocks] of rawBoardStocks.entries()) {
+    const rawZtCount = stocks.size;
+    const totalCount = input.totalCountByBoard[board] ?? null;
+    if (isBroadOrNoiseBoard(board)) {
+      if (rawZtCount >= REVIEW_THRESHOLDS.minEmRawZtForSizeCheck) {
+        filteredBroadThemes.push({
+          themeName: board,
+          rawZtCount,
+          memberTotalCount: totalCount,
+          reason: '宽泛/噪声标签',
+        });
+      }
+      continue;
+    }
+    if (totalCount === null || totalCount <= 0) continue;
+    if (totalCount > maxConstituents) {
+      if (rawZtCount >= REVIEW_THRESHOLDS.minEmRawZtForSizeCheck) {
+        filteredBroadThemes.push({
+          themeName: board,
+          rawZtCount,
+          memberTotalCount: totalCount,
+          reason: `成分超过 ${maxConstituents} 只`,
+        });
+      }
+      continue;
+    }
+    eligibleRawCount.set(board, rawZtCount);
+  }
+
+  filteredBroadThemes.sort(
+    (a, b) =>
+      b.rawZtCount - a.rawZtCount ||
+      (b.memberTotalCount ?? -1) - (a.memberTotalCount ?? -1) ||
+      (a.themeName < b.themeName ? -1 : 1),
+  );
+
+  const strengthOf = (board: string): number => {
+    const hit = rankLookup.get(board) ?? rankLookup.get(normalizeThemeKey(board));
+    return hit?.strength ?? 0;
+  };
+
+  const attributionSource: AttributionSource = kplRankings.length > 0 ? 'em_f10_kpl_rank' : 'em_f10_tight';
+  const primaryBuckets = new Map<string, Map<string, ZtPoolStock>>();
+
+  // 单股主归因：每只涨停股仅计入 1 个最聚焦候选板块
+  for (const stock of cleaned) {
+    const c6 = code6Of(stock.code);
+    const candidatesForStock = [...new Set((input.conceptsByCode[c6] ?? []).map((x) => x.trim()))].filter((b) =>
+      eligibleRawCount.has(b),
+    );
+    if (candidatesForStock.length === 0) continue;
+    candidatesForStock.sort((a, b) => {
+      const sa = strengthOf(a);
+      const sb = strengthOf(b);
+      if ((sa > 0) !== (sb > 0)) return sb > 0 ? 1 : -1;
+      if (sa !== sb) return sb - sa;
+      const ta = input.totalCountByBoard[a] as number;
+      const tb = input.totalCountByBoard[b] as number;
+      const da = (eligibleRawCount.get(a) ?? 0) / ta;
+      const db = (eligibleRawCount.get(b) ?? 0) / tb;
+      if (Math.abs(db - da) > 1e-6) return db - da;
+      if (ta !== tb) return ta - tb;
+      const ra = eligibleRawCount.get(a) ?? 0;
+      const rb = eligibleRawCount.get(b) ?? 0;
+      if (rb !== ra) return rb - ra;
+      return a < b ? -1 : 1;
+    });
+    const winner = candidatesForStock[0]!;
+    let bucket = primaryBuckets.get(winner);
+    if (!bucket) {
+      bucket = new Map<string, ZtPoolStock>();
+      primaryBuckets.set(winner, bucket);
+    }
+    bucket.set(stock.code, stock);
+  }
+
+  const candidates: FermentedThemeCandidate[] = [...primaryBuckets.entries()]
+    .filter(([, bucket]) => bucket.size > minZtExclusive)
+    .map(([themeName, bucket]) => {
+      const totalCount = input.totalCountByBoard[themeName] ?? null;
+      const rankHit = rankLookup.get(themeName) ?? rankLookup.get(normalizeThemeKey(themeName)) ?? null;
+      return {
+        themeName,
+        ztCount: bucket.size,
+        ztStocks: [...bucket.values()],
+        plateId: rankHit?.plateId ?? null,
+        kplStrength: rankHit?.strength ?? null,
+        memberTotalCount: totalCount,
+        rawZtCount: eligibleRawCount.get(themeName) ?? bucket.size,
+        attributionSource,
+      };
+    })
+    .sort((a, b) => {
+      if (b.ztCount !== a.ztCount) return b.ztCount - a.ztCount;
+      const sa = a.kplStrength ?? -1;
+      const sb = b.kplStrength ?? -1;
+      if (sb !== sa) return sb - sa;
+      const da = a.memberTotalCount ? (a.rawZtCount ?? a.ztCount) / a.memberTotalCount : 0;
+      const db = b.memberTotalCount ? (b.rawZtCount ?? b.ztCount) / b.memberTotalCount : 0;
+      if (Math.abs(db - da) > 1e-6) return db - da;
+      return a.themeName < b.themeName ? -1 : 1;
+    });
+
+  return { candidates, attributionSource, filteredBroadThemes, coveredZt };
+}
+
+/**
+ * 当开盘啦主板块名在东财 F10 中精确匹配为 0 时（如「海南」→「海南自贸」），
+ * 按涨停股重合度挑选最聚焦的东财 F10 概念板用于锁定成分基线。
+ */
+export function pickBestEmOverlapBoard(
+  ztCodes: readonly string[],
+  conceptsByCode: Readonly<Record<string, readonly string[]>>,
+  totalCountByBoard: Readonly<Record<string, number | null | undefined>>,
+): { boardName: string; overlap: number; totalCount: number | null } | null {
+  const normalized = [...new Set(ztCodes.map((c) => code6Of(c)).filter(Boolean))];
+  if (normalized.length === 0) return null;
+  const minOverlap = Math.max(2, Math.ceil(normalized.length * 0.5));
+  const overlapMap = new Map<string, Set<string>>();
+
+  for (const c6 of normalized) {
+    for (const raw of conceptsByCode[c6] ?? []) {
+      const name = raw.trim();
+      if (!name || isBroadOrNoiseBoard(name)) continue;
+      let set = overlapMap.get(name);
+      if (!set) {
+        set = new Set<string>();
+        overlapMap.set(name, set);
+      }
+      set.add(c6);
+    }
+  }
+
+  const ranked = [...overlapMap.entries()]
+    .map(([boardName, set]) => ({
+      boardName,
+      overlap: set.size,
+      totalCount: totalCountByBoard[boardName] ?? null,
+    }))
+    .filter((item) => item.overlap >= minOverlap)
+    .sort(
+      (a, b) =>
+        b.overlap - a.overlap ||
+        (a.totalCount ?? Number.MAX_SAFE_INTEGER) - (b.totalCount ?? Number.MAX_SAFE_INTEGER) ||
+        (a.boardName < b.boardName ? -1 : 1),
+    );
+
+  return ranked.length > 0 ? ranked[0]! : null;
 }
 
 /**
@@ -808,8 +1204,27 @@ export function renderDailyReviewMarkdown(input: {
     `- **板块统计**：今日发酵（涨停 > ${REVIEW_THRESHOLDS.startZtExclusive} 家）**${input.summary.fermentedCount}** 个，其中新启动 **${input.summary.newStartedCount}** 个；持续跟踪中 **${input.summary.activeTrackedCount}** 个；今日确认退潮 **${input.summary.fadedTodayCount}** 个`,
   );
   lines.push(
-    `- **规则口径**：启动 = 涨停 > 8 家（≥9家）；涨幅 = 首板/普通股自启动日前收起算，身位板本身自其连板首板日前收起算；一字板 = 09:25 首封且全天未开板；退潮 = 龙头大跌或板块批量地板（跌停 ≥ ${REVIEW_THRESHOLDS.fadeBatchDtMin} 家）`,
+    `- **规则口径**：启动 = 涨停 > 8 家（≥9家，单日上限 Top ${input.summary.maxNewThemesPerDay ?? REVIEW_THRESHOLDS.maxNewStartThemesPerDay}）；涨幅 = 首板/普通股自启动日前收起算，身位板本身自其连板首板日前收起算；一字板 = 09:25 首封且全天未开板；退潮 = 龙头大跌或板块批量地板（跌停 ≥ ${REVIEW_THRESHOLDS.fadeBatchDtMin} 家）`,
   );
+  if (input.summary.attributionLabel) {
+    lines.push(`- **归因来源**：${input.summary.attributionLabel}`);
+  }
+  if (input.summary.kplTopPlates && input.summary.kplTopPlates.length > 0) {
+    const ref = input.summary.kplTopPlates
+      .slice(0, 6)
+      .map((p) => `${p.name}(${p.strength}${p.pct !== null ? `, ${fmtPctText(p.pct)}` : ''})`)
+      .join('、');
+    lines.push(`- **开盘啦强弱榜参考（不等同涨停启动）**：${ref}`);
+  }
+  if (input.summary.filteredBroadThemes && input.summary.filteredBroadThemes.length > 0) {
+    const filtered = input.summary.filteredBroadThemes
+      .slice(0, 8)
+      .map((f) => `${f.themeName}(${f.rawZtCount}板${f.memberTotalCount ? `/${f.memberTotalCount}只` : ''})`)
+      .join('、');
+    lines.push(
+      `- **已过滤宽泛/噪声板块（${input.summary.filteredBroadThemes.length} 个）**：${filtered}${input.summary.filteredBroadThemes.length > 8 ? ' 等' : ''}`,
+    );
+  }
   lines.push('');
 
   lines.push('## 二、今日最发酵板块（涨停 > 8 家）');

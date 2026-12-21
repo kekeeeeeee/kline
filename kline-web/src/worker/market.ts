@@ -34,6 +34,7 @@ const ALLOWED_HOSTS = new Set([
   'datacenter.eastmoney.com',
   'x-quote.cls.cn',
   'apphis.longhuvip.com',
+  'apphq.longhuvip.com',
 ]);
 
 const MAX_BODY_BYTES = 3 * 1024 * 1024;
@@ -364,6 +365,35 @@ export async function fetchCoreThemeSnapshot(stocks: readonly { code: string }[]
   return { map, coveredStocks: Object.keys(map).length, pagesFetched: totalPagesFetched, truncated: anyTruncated };
 }
 
+export async function fetchThemeMemberCounts(boardNames: readonly string[]): Promise<Record<string, number | null>> {
+  const out: Record<string, number | null> = {};
+  const unique = [...new Set(boardNames.map((n) => n.trim()).filter(Boolean))];
+  if (unique.length === 0) return out;
+  await mapLimit(unique, 5, async (name) => {
+    try {
+      const url = new URL(F10_THEME_URL);
+      url.search = new URLSearchParams({
+        reportName: 'RPT_F10_CORETHEME_BOARDTYPE',
+        columns: 'SECURITY_CODE',
+        filter: `(BOARD_NAME="${name.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}")(IS_PRECISE="1")`,
+        pageNumber: '1',
+        pageSize: '1',
+      }).toString();
+      const payload = await fetchJson(url, { headers: EM_HEADERS, timeoutMs: 6000 });
+      if (!M.isRecord(payload) || payload.success === false) {
+        out[name] = null;
+        return;
+      }
+      const result = M.isRecord(payload.result) ? payload.result : null;
+      const count = result ? M.toFiniteNumber(result.count) : null;
+      out[name] = count !== null && count >= 0 ? Math.trunc(count) : null;
+    } catch {
+      out[name] = null;
+    }
+  });
+  return out;
+}
+
 export async function fetchThemeMembers(name: string): Promise<{ items: Array<{ code6: string; name: string }>; complete: boolean }> {
   const items: Array<{ code6: string; name: string }> = []; const seen = new Set<string>(); let pages = 1, fetched = 0;
   for (let page = 1; page <= 6; page++) {
@@ -475,6 +505,103 @@ async function fetchKaipanlaZte(date: string): Promise<M.KaipanlaZteSnapshot | n
     timeoutMs: 4500,
   });
   return M.parseKaipanlaZtePayload(payload);
+}
+
+/**
+ * 分页抓取开盘啦历史涨停池（`apphis HisHomeDingPan/HisDaBanList`，单一主板块 `row[16]`）。
+ * 当日盘后未归档时返回 `ok: false`（`errcode=1020`）。
+ */
+export async function fetchKaipanlaHisDaBanList(date: string): Promise<{ items: M.KaipanlaDaBanItem[]; ok: boolean }> {
+  if (!M.isValidDateOnly(date)) return { items: [], ok: false };
+  const url = new URL('https://apphis.longhuvip.com/w1/api/index.php');
+  const items: M.KaipanlaDaBanItem[] = [];
+  for (let idx = 0; idx < 240; idx += 60) {
+    const body = new URLSearchParams({
+      apiv: 'w38',
+      PhoneOSNew: '2',
+      VerSion: '5.17.0.9',
+      c: 'HisHomeDingPan',
+      a: 'HisDaBanList',
+      Day: date,
+      PidType: '1',
+      Order: '0',
+      Type: '6',
+      Index: String(idx),
+      st: '60',
+    }).toString();
+    const payload = await fetchJson(url, {
+      method: 'POST',
+      headers: KPL_HEADERS,
+      body,
+      timeoutMs: 5000,
+    });
+    const parsed = M.parseKaipanlaDaBanListPayload(payload);
+    if (!parsed.ok) return { items: [], ok: false };
+    items.push(...parsed.items);
+    if (parsed.items.length < 60) break;
+  }
+  return { items, ok: items.length > 0 };
+}
+
+/**
+ * 抓取开盘啦板块/概念强弱榜（`ZhiShuRanking/RealRankingInfo`）。
+ * 传入 `date` 时查历史 `apphis`；不传 `date` 时查实时 `apphq`（已实测无占位假数据）。
+ */
+export async function fetchKaipanlaZhiShuRanking(date?: string | null): Promise<M.KaipanlaPlateRankItem[] | null> {
+  const isHis = Boolean(date && M.isValidDateOnly(date));
+  const host = isHis ? 'apphis.longhuvip.com' : 'apphq.longhuvip.com';
+  const url = new URL(`https://${host}/w1/api/index.php`);
+  const params: Record<string, string> = {
+    apiv: 'w38',
+    PhoneOSNew: '2',
+    VerSion: '5.17.0.9',
+    c: 'ZhiShuRanking',
+    a: 'RealRankingInfo',
+    ZSType: '7',
+    Type: '1',
+    Order: '1',
+    Index: '0',
+    st: '30',
+  };
+  if (isHis && date) params.Date = date;
+  const payload = await fetchJson(url, {
+    method: 'POST',
+    headers: KPL_HEADERS,
+    body: new URLSearchParams(params).toString(),
+    timeoutMs: 5000,
+  });
+  return M.parseKaipanlaZhiShuRankingPayload(payload);
+}
+
+/**
+ * 抓取开盘啦历史板块核心股池（`ZhiShuStockList_W8`），仅作东财成分无法匹配时的兜底。
+ */
+export async function fetchKaipanlaPlateStocks(
+  plateId: string,
+  date: string,
+): Promise<Array<{ code6: string; name: string }> | null> {
+  if (!plateId || !/^\d+$/.test(plateId) || !M.isValidDateOnly(date)) return null;
+  const url = new URL('https://apphis.longhuvip.com/w1/api/index.php');
+  const body = new URLSearchParams({
+    apiv: 'w38',
+    PhoneOSNew: '2',
+    VerSion: '5.17.0.9',
+    c: 'ZhiShuRanking',
+    a: 'ZhiShuStockList_W8',
+    PlateID: plateId,
+    Date: date,
+    Type: '6',
+    Order: '1',
+    Index: '0',
+    st: '100',
+  }).toString();
+  const payload = await fetchJson(url, {
+    method: 'POST',
+    headers: KPL_HEADERS,
+    body,
+    timeoutMs: 5000,
+  });
+  return M.parseKaipanlaPlateStockListPayload(payload);
 }
 
 type PersistedDailyStatsRow = {
