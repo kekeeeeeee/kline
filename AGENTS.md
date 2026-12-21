@@ -50,7 +50,8 @@
 |---|---|
 | 语言与运行时版本 | TypeScript（ESM，Node.js 22+ / Cloudflare Workers `compatibility_date: 2026-12-16`）；历史辅助分析模块为 Python 3.12+（已归档至 `legacy/python-research/`） |
 | 主框架与版本 | 前端：React 19.3 + Vite 8.4 + Tailwind CSS 4 + KLineChart 10 + ECharts 6.1 + lucide-react；后端：Hono 5.0 + Cloudflare Workers + Zod 4.6 + Better Auth 密码哈希 + otplib 13.6 |
-| 构建工具与标准构建命令 | npm + Vite + Wrangler；在 `kline-web/` 目录执行：`npm run typecheck`、`npm test`、`npm run build`；部署执行 `npm run deploy` |
+| 构建工具与标准构建命令 | npm + Vite + Wrangler；在 `kline-web/` 目录执行：`npm run typecheck`、`npm test`、`npm run build`；本机一键同步线上执行 `npm run sync:cf`；推送 `main` 由 `.github/workflows/deploy-cloudflare.yml` 自动完成远端 D1 迁移与 Cloudflare 发布 |
+| 本地与线上同步约定 | 双击桌面 `Kline 本地看盘.lnk`（`scripts/start-local.ps1`）自动快进拉取 `main`、按需同步依赖、重建前端、应用本地 D1 迁移并热重启；推送 `main` 后由 GitHub Actions 自动执行远端 D1 迁移并同步发布到 `https://kline.loc.cc` |
 | 分层结构与目录约定 | 主工程 `kline-web/`：`src/client/`（按 `components/`、`pages/`、`styles/` 模块化组织）、`src/worker/`（Worker API 与 Durable Objects）、`src/shared/`（前后端共享行情与 `strategies/` 策略插件层）、`migrations/`（D1 SQL 迁移）、`tests/`（单测与 Playwright E2E）；旧本机参考目录已归档至 `legacy/python-research/` |
 | 数据存储与中间件 | Cloudflare D1（SQLite：`users`、`sessions`、`invites`、`audit_events`、`rate_limits`、`recovery_codes`、`password_resets`、`watchlist`、`notes`、`reports`、`jobs`）；Cloudflare Durable Objects（`MarketFeed`、`ResearchRunner`，SQLite 存储） |
 | 配置与密钥位置 | `kline-web/wrangler.jsonc`（Worker/D1/DO/路由配置）；本地密钥在 `kline-web/.dev.vars`（不进 Git）；生产密钥通过 `wrangler secret put` 注入（`APP_SECRET`、`SETUP_TOKEN`、可选 `MODEL_*`） |
