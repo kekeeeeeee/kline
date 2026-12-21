@@ -16,5 +16,6 @@
     "run_worker_first": ["/api/*"]
   },
   "workers_dev": true,
+  "triggers": { "crons": ["15 7 * * 1-5", "35 7 * * 1-5"] },
   "routes": [{ "pattern": "kline.loc.cc", "custom_domain": true }], "vars": { "APP_NAME": "Kline", "APP_ORIGIN": "https://kline.loc.cc" }
 }

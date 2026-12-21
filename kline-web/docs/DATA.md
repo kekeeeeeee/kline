@@ -21,6 +21,11 @@
 | `GET /api/stats?days=`（别名 `/api/stats`） | 最近 1–15 个交易日统计，返回 `rows` 与 `notes`，含全部原统计列名的值和 null 说明 |
 | `GET /api/stats.csv?days=` | 服务端 CSV，UTF-8 BOM、中文表头、公式注入防护 |
 | `GET /api/auction?date=`（别名 `/api/auction`） | 可核验的 09:25 一字板及开盘涨幅；最新交易日另尝试当前 F10 精准概念的同题材候选 `candidateThemes`，带 `themeEvidence` 覆盖率/截断/限制；恒 `complete:false`，列出未计算字段和原因 |
+| `GET /api/market/review?date=`（别名 `/api/review`） | 盘后板块复盘与周期跟踪（支持 `?date=YYYY-MM-DD`），返回今日发酵板块（涨停 > 8）、启动后天数 `dayIndex`、高度票、最高涨幅票、>40% 个股、启动日专项清单、生命周期台账与 Markdown 简报 |
+| `GET /api/market/review/dates` | 已归档的盘后复盘交易日索引（最近 60 个交易日） |
+| `GET /api/market/review/cycles` / `/:id` | 活跃/已退潮板块周期台账及单周期每日轨迹（D1→D2→…→退潮） |
+| `GET /api/market/review.csv?date=`（别名 `/api/review.csv`） | 盘后板块复盘 CSV 导出（UTF-8 BOM、CRLF、公式注入防护） |
+| `POST /api/market/review/run` | 手动生成/重算指定或最新交易日的盘后复盘（需登录 + CSRF） |
 
 `/api/market/*` 与 `/api/stats*`、`/api/auction` 等由 Worker 鉴权；兼容 `/api/stats` 别名必须带有效会话，不会因为登录 Cookie 或 GET 可缓存就把会员数据缓存到共享层。返回头 `Cache-Control: private, no-store`。
 
@@ -30,6 +35,7 @@
 - **基础统计**：涨跌停/连板/最高板/炸板率/成交额按原口径非 ST 去重；昨涨停/昨连板均值来自目标日昨日涨停池；`prevZbPerf`、历史日期 `upCount/downCount` 仅在可取得时返回，绝大部分为 null 并注明，非唯一历史源不可据此比较趋势。旧的 `x+X` 反包形态加权、跨历史全量初版没有完整迁移，`maxBoardText` 是当期最高连板而非旧版筛选反包。**不满足原版 20 列全部有数**。
 - **竞价筛选**：完成可核验事实层：非 ST、09:25 首封；对最新日通过报价、历史日通过不复权日 K 验证开盘涨幅（历史样本最多 30 只）。最新交易日还通过东财 F10 当前 `IS_PRECISE=1` 概念快照聚合“同概念至少 2 只一字”的 `candidateThemes`，界面显示候选卡片、覆盖率和是否截断。**概念是查询时快照、不是目标日当时历史成分**，不可据此声称历史“从未发酵”；原版 `breakoutThemes` 与两条正式策略仍标记未计算，辅助回溯见下一条。历史日不计算题材候选。保留原版噪声概念过滤。
 - **竞价辅助回溯（新增）**：最新日取前 6 个候选题材的当前 F10 成员，按当前成员计算过去 20 个交易日涨停池交集（原阈值单日涨停≥5或一字≥2），并给出 `provisionalThemes.fermentation`、`skippedThemes`。仅“完整20日且未达到阈值”的题材进入辅助候选：20cm 成员仅当同日开盘涨幅≥15% 才列 `strategy20cm`；主板的昨日涨停成员非今日一字且有同日有效报价才列 `strategyPositionBoard`。这些结果在 `provisionalThemes` 中，`basis=current-membership-retrospective`，**并非原版历史时点复现**，不把原 `breakoutThemes/strategy20cm/strategyPositionBoard` 从未计算列表移除，UI 单列为“当前成分回溯，非历史时点复现”。当前样本两候选题材均达到回溯发酵阈值，所以两条辅助策略结果为空；未取得实际非空候选的视觉样本。缺失成分/报价不补零，截断或缺失历史时不能判未发酵。
+- **盘后板块复盘与周期跟踪（`#/review`）**：每个交易日收盘后由 Cron Trigger（北京时间 15:15 / 15:35，非交易日自动记录 `skipped_holiday` 跳过）或手动触发落库至 D1（`daily_review_runs` / `theme_cycles` / `theme_cycle_members` / `theme_daily_stats`）。口径：东财 F10 精准概念（`IS_PRECISE=1`，剔除 ST 与噪声标签）当日涨停 > 8 家（≥9家）启动周期；启动日锁定成分与基准前收价（启动日首板/普通股取启动日前收，启动日身位板回溯其连板首板日前收）；严格一字板要求 09:25 首封、炸板=0 且有 OHLC 时 `open=high=low`；持续按交易日历递推 `dayIndex` 并统计高度票、最高涨幅票、>40% 清单与启动日三项专项（连板>1、未开板一字、成交额>30亿涨停），直到触发**龙头个股大跌**（跌停或主板 ≤ -7% / 20cm ≤ -10% / 30cm ≤ -12%）或**板块批量地板**（当日非 ST 跌停 ≥ 3 家）后确认退潮归档。
 - **CrewAI**：网页 `ai-worker-workflow` 是新的轻量流程不是 CrewAI；旧 Python CrewAI 入口/原项目未删。不能在 Worker 中直接运行 Python/CrewAI；部署侧见 RESEARCH.md，未验证真实付费模型调用。三阶段需要 JSON 研究事实，但只实现了有限报价/日 K/财务字段，市场新闻与逐笔缺失，提示明确未知。
 
 ## 分钟、复权与日终

@@ -3,7 +3,8 @@ import { authRoutes, adminRoutes, getSession, publicUser, SESSION_COOKIE, type S
 import { mac, requireSecret } from './crypto.ts';
 import { cookieValue } from './validation.ts';
 import { contentRoutes } from './content.ts';
-import { marketRoutes } from './market.ts';
+import { marketRoutes, type MarketBindings } from './market.ts';
+import { reviewRoutes, runDailyReviewJob } from './daily-review.ts';
 import { stripAliasPrefix } from './market-alias.ts';
 import { ApiError, str, type Env } from './validation.ts';
 export { MarketFeed } from './market.ts';
@@ -51,12 +52,14 @@ app.route('/api/auth', authRoutes);
 app.route('/api/admin', adminRoutes);
 app.route('/api', contentRoutes);
 app.route('/api/market', marketRoutes);
-// 统计和竞价是行情接口的子路径。保留旧页面的 /api 路径作为有登录保护的兼容别名。
-for (const name of ['stats', 'stats.csv', 'auction']) {
+app.route('/api/market', reviewRoutes);
+// 统计、竞价与盘后复盘是行情接口的子路径。保留旧页面的 /api 路径作为有登录保护的兼容别名。
+for (const name of ['stats', 'stats.csv', 'auction', 'review', 'review.csv']) {
   app.on(['GET', 'POST'], `/api/${name}`, async (c) => {
     const session = await getSession(c.req.raw, c.env);
     if (!session) throw new ApiError(401, 'UNAUTHENTICATED', '请先登录');
-    return marketRoutes.fetch(stripAliasPrefix(c.req.raw, name), c.env, c.executionCtx);
+    const target = name.startsWith('review') ? reviewRoutes : marketRoutes;
+    return target.fetch(stripAliasPrefix(c.req.raw, name), c.env, c.executionCtx);
   });
 }
 
@@ -70,4 +73,23 @@ app.onError((err, c) => {
   return c.json({ error: '服务暂时不可用，请稍后重试', code: 'INTERNAL_ERROR' }, 500);
 });
 
-export default app;
+export default {
+  fetch: app.fetch,
+  async scheduled(event: ScheduledEvent, env: Env & MarketBindings, ctx: ExecutionContext): Promise<void> {
+    ctx.waitUntil(
+      runDailyReviewJob(env, {
+        triggerSource: 'cron',
+        requireTodayTrading: true,
+      }).catch((err) => {
+        console.error(
+          JSON.stringify({
+            event: 'daily_review_cron_failed',
+            cron: event.cron,
+            at: new Date().toISOString(),
+            error: err instanceof Error ? err.message : 'unknown',
+          }),
+        );
+      }),
+    );
+  },
+};

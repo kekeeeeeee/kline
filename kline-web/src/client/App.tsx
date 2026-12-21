@@ -7,6 +7,7 @@ import {
   CandlestickChart,
   Cpu,
   Filter,
+  Flame,
   LogOut,
   Menu,
   Search,
@@ -26,6 +27,7 @@ import { AuthScreen, type AuthResponse } from './pages/AuthScreen';
 import { ResetPasswordScreen } from './pages/ResetPasswordScreen';
 import { TerminalPage, smartNormalizeCode } from './pages/TerminalPage';
 import { ReviewDashboardPage } from './pages/ReviewDashboardPage';
+import { DailyReviewPage } from './pages/DailyReviewPage';
 import { StatsPage } from './pages/StatsPage';
 import { AuctionPage } from './pages/AuctionPage';
 import { StrategiesPage } from './pages/StrategiesPage';
@@ -37,6 +39,7 @@ import { AdminPage } from './pages/AdminPage';
 export type RouteName =
   | 'terminal'
   | 'overview'
+  | 'review'
   | 'stats'
   | 'auction'
   | 'strategies'
@@ -61,6 +64,8 @@ const ROUTE_ALIASES: Record<string, RouteName> = {
   overview: 'overview',
   home: 'overview',
   market: 'overview',
+  review: 'review',
+  'daily-review': 'review',
   stats: 'stats',
   statistics: 'stats',
   auction: 'auction',
@@ -363,6 +368,7 @@ function AppInner() {
       items: [
         { path: 'terminal', label: '实时看盘', icon: <CandlestickChart size={15} /> },
         { path: 'overview', label: '情绪复盘', icon: <Activity size={15} /> },
+        { path: 'review', label: '板块复盘', icon: <Flame size={15} /> },
         { path: 'stats', label: '基础统计', icon: <BarChart3 size={15} /> },
         { path: 'auction', label: '竞价筛选', icon: <Filter size={15} /> },
       ],
@@ -388,6 +394,7 @@ function AppInner() {
     switch (route) {
       case 'terminal': return <TerminalPage query={query} />;
       case 'overview': return <ReviewDashboardPage />;
+      case 'review': return <DailyReviewPage />;
       case 'stats': return <StatsPage />;
       case 'auction': return <AuctionPage />;
       case 'strategies': return <StrategiesPage />;

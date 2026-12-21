@@ -46,7 +46,7 @@ const AUCTION_SOURCE = 'proxy.finance.qq.com+push2ex.eastmoney.com+qt.gtimg.cn+d
 
 const POOL_LABEL_CN: Record<M.PoolKind, string> = { zt: '涨停池', zb: '炸板池', dt: '跌停池', prevZt: '昨日涨停池' };
 
-const INDEX_DEFS: Array<{ key: M.IndexKey; code: string; name: string; ref: M.SecurityRef }> = [
+export const INDEX_DEFS: Array<{ key: M.IndexKey; code: string; name: string; ref: M.SecurityRef }> = [
   { key: 'sh', code: '000001.SH', name: '上证指数', ref: { code: '000001.SH', exchange: 'SH', symbol: 'sh000001', code6: '000001' } },
   { key: 'sz', code: '399001.SZ', name: '深证成指', ref: { code: '399001.SZ', exchange: 'SZ', symbol: 'sz399001', code6: '399001' } },
   { key: 'cyb', code: '399006.SZ', name: '创业板指', ref: { code: '399006.SZ', exchange: 'SZ', symbol: 'sz399006', code6: '399006' } },
@@ -66,15 +66,15 @@ class BadRequestError extends Error {
   }
 }
 
-function safeErrorText(err: unknown, fallback = '上游请求失败'): string {
+export function safeErrorText(err: unknown, fallback = '上游请求失败'): string {
   return err instanceof UpstreamError ? err.message : fallback;
 }
 
-function uniqueErrors(list: readonly string[]): string[] {
+export function uniqueErrors(list: readonly string[]): string[] {
   return [...new Set(list.map((s) => s.trim()).filter(Boolean))];
 }
 
-async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
+export async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
   const results: R[] = new Array(items.length);
   let next = 0;
   const worker = async () => {
@@ -173,7 +173,7 @@ async function fetchJson(url: URL, options: FetchOptions = {}): Promise<unknown>
 /* 上游数据抓取（只使用固定 URL 模板 + 已校验参数）                      */
 /* ------------------------------------------------------------------ */
 
-async function fetchTencentQuotes(refs: readonly M.SecurityRef[]): Promise<{ quotes: M.TencentQuote[]; errors: string[] }> {
+export async function fetchTencentQuotes(refs: readonly M.SecurityRef[]): Promise<{ quotes: M.TencentQuote[]; errors: string[] }> {
   const bySymbol = new Map<string, M.TencentQuote>();
   const errors: string[] = [];
   const failedSymbols = new Set<string>();
@@ -209,7 +209,7 @@ async function fetchTencentQuotes(refs: readonly M.SecurityRef[]): Promise<{ quo
 
 type KlineFetchResult = { bars: M.KlineBar[]; name: string | null; invalidRows: number };
 
-async function fetchTencentKline(ref: M.SecurityRef, count: number, adjust: M.KlineAdjust, interval: M.KlinePeriod = 'day'): Promise<KlineFetchResult> {
+export async function fetchTencentKline(ref: M.SecurityRef, count: number, adjust: M.KlineAdjust, interval: M.KlinePeriod = 'day'): Promise<KlineFetchResult> {
   const safeCount = Math.max(1, Math.min(650, Math.floor(count)));
   const adj = adjust === 'none' ? '' : adjust;
   const key = adjust === 'qfq' ? `qfq${interval}` : adjust === 'hfq' ? `hfq${interval}` : interval;
@@ -309,43 +309,50 @@ async function fetchTencentMinuteSnapshot(ref: M.SecurityRef): Promise<M.Intrada
 
 const F10_THEME_URL = 'https://datacenter.eastmoney.com/securities/api/data/v1/get';
 /**
- * 当前时间的 F10“精准概念”快照，不是带生效日期的历史成分库。只用于最新交易日聚合，
- * 并报告覆盖率/截断；不能据此声称某人气题材在过去 20 日“从未发酵”。
+ * 当前时间的 F10“精准概念”快照，不是带生效日期的历史成分库。按 60 只/批分片查询，
+ * 避免大盘涨停家数较多时 URL 过长；并如实报告覆盖率与分页截断情况。
  */
-async function fetchCoreThemeSnapshot(stocks: readonly M.AuctionStock[]): Promise<{ map: Record<string, string[]>; coveredStocks: number; pagesFetched: number; truncated: boolean }> {
+export async function fetchCoreThemeSnapshot(stocks: readonly { code: string }[]): Promise<{ map: Record<string, string[]>; coveredStocks: number; pagesFetched: number; truncated: boolean }> {
   const codes = [...new Set(stocks.map((s) => s.code.split('.')[0]!).filter((x) => /^\d{6}$/.test(x)))];
   if (codes.length === 0) return { map: {}, coveredStocks: 0, pagesFetched: 0, truncated: false };
   const map: Record<string, string[]> = {};
-  let pages = 1, fetched = 0;
-  for (let page = 1; page <= 6; page++) {
-    const url = new URL(F10_THEME_URL);
-    url.search = new URLSearchParams({
-      reportName: 'RPT_F10_CORETHEME_BOARDTYPE',
-      columns: 'SECURITY_CODE,SECURITY_NAME_ABBR,BOARD_NAME,IS_PRECISE',
-      filter: `(SECURITY_CODE in (${codes.map((c) => `"${c}"`).join(',')}))(IS_PRECISE="1")`,
-      pageNumber: String(page), pageSize: '500',
-    }).toString();
-    const payload = await fetchJson(url, { headers: EM_HEADERS, timeoutMs: 10000 });
-    if (!M.isRecord(payload) || payload.success === false) throw new UpstreamError('东财 F10 主题接口返回失败');
-    const result = M.isRecord(payload.result) ? payload.result : null;
-    const rows = result && Array.isArray(result.data) ? result.data : [];
-    if (page === 1) pages = Math.max(1, Math.trunc(M.toFiniteNumber(result?.pages) ?? 1));
-    fetched = page;
-    for (const row of rows) {
-      if (!M.isRecord(row)) continue;
-      const code = typeof row.SECURITY_CODE === 'string' ? row.SECURITY_CODE.trim() : '';
-      const name = typeof row.BOARD_NAME === 'string' ? row.BOARD_NAME.trim() : '';
-      if (!/^\d{6}$/.test(code) || !name || M.AUCTION_NOISE_BOARDS.has(name)) continue;
-      const bucket = map[code] ?? [];
-      if (!bucket.includes(name)) bucket.push(name);
-      map[code] = bucket;
+  let totalPagesFetched = 0;
+  let anyTruncated = false;
+  for (let start = 0; start < codes.length; start += 60) {
+    const chunk = codes.slice(start, start + 60);
+    let pages = 1, fetched = 0;
+    for (let page = 1; page <= 6; page++) {
+      const url = new URL(F10_THEME_URL);
+      url.search = new URLSearchParams({
+        reportName: 'RPT_F10_CORETHEME_BOARDTYPE',
+        columns: 'SECURITY_CODE,SECURITY_NAME_ABBR,BOARD_NAME,IS_PRECISE',
+        filter: `(SECURITY_CODE in (${chunk.map((c) => `"${c}"`).join(',')}))(IS_PRECISE="1")`,
+        pageNumber: String(page), pageSize: '500',
+      }).toString();
+      const payload = await fetchJson(url, { headers: EM_HEADERS, timeoutMs: 10000 });
+      if (!M.isRecord(payload) || payload.success === false) throw new UpstreamError('东财 F10 主题接口返回失败');
+      const result = M.isRecord(payload.result) ? payload.result : null;
+      const rows = result && Array.isArray(result.data) ? result.data : [];
+      if (page === 1) pages = Math.max(1, Math.trunc(M.toFiniteNumber(result?.pages) ?? 1));
+      fetched = page;
+      totalPagesFetched++;
+      for (const row of rows) {
+        if (!M.isRecord(row)) continue;
+        const code = typeof row.SECURITY_CODE === 'string' ? row.SECURITY_CODE.trim() : '';
+        const name = typeof row.BOARD_NAME === 'string' ? row.BOARD_NAME.trim() : '';
+        if (!/^\d{6}$/.test(code) || !name || M.AUCTION_NOISE_BOARDS.has(name)) continue;
+        const bucket = map[code] ?? [];
+        if (!bucket.includes(name)) bucket.push(name);
+        map[code] = bucket;
+      }
+      if (rows.length === 0 || page >= pages) break;
     }
-    if (rows.length === 0 || page >= pages) break;
+    if (pages > fetched) anyTruncated = true;
   }
-  return { map, coveredStocks: Object.keys(map).length, pagesFetched: fetched, truncated: pages > fetched };
+  return { map, coveredStocks: Object.keys(map).length, pagesFetched: totalPagesFetched, truncated: anyTruncated };
 }
 
-async function fetchThemeMembers(name: string): Promise<{ items: Array<{ code6: string; name: string }>; complete: boolean }> {
+export async function fetchThemeMembers(name: string): Promise<{ items: Array<{ code6: string; name: string }>; complete: boolean }> {
   const items: Array<{ code6: string; name: string }> = []; const seen = new Set<string>(); let pages = 1, fetched = 0;
   for (let page = 1; page <= 6; page++) {
     const url = new URL(F10_THEME_URL);
@@ -826,7 +833,7 @@ async function withCache<T>(env: MarketBindings, key: string, ttlSeconds: number
   return fresh;
 }
 
-async function fetchPoolsViaStore(
+export async function fetchPoolsViaStore(
   env: MarketBindings,
   requests: ReadonlyArray<{ kind: M.PoolKind; date: string }>,
 ): Promise<Map<string, PoolBatchEntry>> {
@@ -872,7 +879,7 @@ async function fetchPoolsViaStore(
   return map;
 }
 
-function poolItems<K extends M.PoolKind>(
+export function poolItems<K extends M.PoolKind>(
   map: Map<string, PoolBatchEntry>,
   kind: K,
   date8: string,
