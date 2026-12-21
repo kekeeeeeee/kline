@@ -108,3 +108,46 @@
   opacity: 0.55;
   cursor: not-allowed;
 }
+
+/* 监控与人气榜在小屏仅滚动表格，固定首列和表头以便对照股票。 */
+.board-page {
+  padding: 14px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  font-size: 12px;
+}
+.board-page h1 { font-size: 16px; font-weight: 600; }
+.board-strip { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.board-strip .t-input { font-size: 12px; padding: 4px 8px; }
+.board-card, .board-scroll {
+  background: var(--color-terminal-panel);
+  border: 1px solid var(--color-terminal-border);
+  border-radius: 6px;
+}
+.board-card { padding: 10px 12px; min-width: 0; }
+button.board-card:hover, .board-card[aria-expanded=true] { border-color: #587cb9; background: var(--color-terminal-panel-2); }
+.board-tabs { display: flex; gap: 14px; overflow-x: auto; border-bottom: 1px solid var(--color-terminal-border); }
+.board-tabs button {
+  cursor: pointer; padding: 5px 3px 8px; white-space: nowrap; color: var(--color-terminal-text-2);
+  border-bottom: 2px solid transparent;
+}
+.board-tabs button[aria-pressed=true] { border-color: #598cff; color: #96b7ff; }
+.board-scroll { overflow: auto; max-height: max(54vh, calc(100dvh - 260px)); }
+.board-table { width: 100%; border-collapse: separate; border-spacing: 0; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.board-table th, .board-table td { padding: 7px 10px; text-align: right; border-bottom: 1px solid var(--color-terminal-border); }
+.board-table th { position: sticky; top: 0; z-index: 2; background: #1b2230; color: var(--color-terminal-text-2); font-weight: 500; }
+.board-table th button { display: inline-flex; align-items: center; gap: 3px; cursor: pointer; }
+.board-table th button:hover { color: white; }
+.board-table th.board-text { white-space: nowrap; }
+.board-table td { background: var(--color-terminal-panel); }
+.board-table tr:hover td { background: var(--color-terminal-panel-2); }
+.board-table :is(td,th):first-child { position: sticky; left: 0; z-index: 1; text-align: left; border-right: 1px solid var(--color-terminal-border); }
+.board-table th:first-child { z-index: 3; }
+.board-table .board-text { white-space: normal; min-width: 152px; max-width: 250px; text-align: left; color: var(--color-terminal-text-2); }
+.board-table small { display: block; margin-top: 2px; font-size: 11px; color: var(--color-terminal-text-2); }
+@media (max-width: 640px) {
+  .board-page { padding: 8px; gap: 8px; }
+  .board-card { padding: 8px; }
+  .board-table th, .board-table td { padding: 7px; }
+}

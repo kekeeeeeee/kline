@@ -9,6 +9,8 @@ import {
   Filter,
   Flame,
   LogOut,
+  ListOrdered,
+  ChartNoAxesCombined,
   Menu,
   Search,
   Shield,
@@ -30,6 +32,8 @@ import { ReviewDashboardPage } from './pages/ReviewDashboardPage';
 import { DailyReviewPage } from './pages/DailyReviewPage';
 import { StatsPage } from './pages/StatsPage';
 import { AuctionPage } from './pages/AuctionPage';
+import { LimitUpPage } from './pages/LimitUpPage';
+import { PopularityPage } from './pages/PopularityPage';
 import { StrategiesPage } from './pages/StrategiesPage';
 import { NotesPage } from './pages/NotesPage';
 import { ReportsPage } from './pages/ReportsPage';
@@ -42,6 +46,8 @@ export type RouteName =
   | 'review'
   | 'stats'
   | 'auction'
+  | 'limit-up'
+  | 'popularity'
   | 'strategies'
   | 'notes'
   | 'reports'
@@ -69,6 +75,8 @@ const ROUTE_ALIASES: Record<string, RouteName> = {
   stats: 'stats',
   statistics: 'stats',
   auction: 'auction',
+  'limit-up': 'limit-up',
+  popularity: 'popularity',
   strategies: 'strategies',
   strategy: 'strategies',
   notes: 'notes',
@@ -367,6 +375,8 @@ function AppInner() {
       label: '盯盘与复盘',
       items: [
         { path: 'terminal', label: '实时看盘', icon: <CandlestickChart size={15} /> },
+        { path: 'limit-up', label: '涨停监控', icon: <ChartNoAxesCombined size={15} /> },
+        { path: 'popularity', label: '人气榜', icon: <ListOrdered size={15} /> },
         { path: 'overview', label: '情绪复盘', icon: <Activity size={15} /> },
         { path: 'review', label: '板块复盘', icon: <Flame size={15} /> },
         { path: 'stats', label: '基础统计', icon: <BarChart3 size={15} /> },
@@ -397,6 +407,8 @@ function AppInner() {
       case 'review': return <DailyReviewPage />;
       case 'stats': return <StatsPage />;
       case 'auction': return <AuctionPage />;
+      case 'limit-up': return <LimitUpPage />;
+      case 'popularity': return <PopularityPage key={user.id} userId={user.id} />;
       case 'strategies': return <StrategiesPage />;
       case 'notes': return <NotesPage />;
       case 'reports': return <ReportsPage query={query} />;

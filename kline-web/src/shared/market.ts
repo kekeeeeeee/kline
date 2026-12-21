@@ -98,6 +98,14 @@ export function chinaToday(nowMs: number = Date.now()): string {
   return new Date(nowMs + SHANGHAI_OFFSET_MS).toISOString().slice(0, 10);
 }
 
+/** 沪深北连续竞价时段，节假日由调用方按上证交易日历核验。 */
+export function isTradingSession(nowMs: number = Date.now()): boolean {
+  const local = new Date(nowMs + SHANGHAI_OFFSET_MS);
+  if (local.getUTCDay() === 0 || local.getUTCDay() === 6) return false;
+  const minutes = local.getUTCHours() * 60 + local.getUTCMinutes();
+  return (minutes >= 9 * 60 + 30 && minutes < 11 * 60 + 30) || (minutes >= 13 * 60 && minutes < 15 * 60);
+}
+
 /** 取 ISO 时间对应的北京时间日期；无法解析时返回 null。 */
 export function chinaDateOfIso(iso: string): string | null {
   const ms = Date.parse(iso);

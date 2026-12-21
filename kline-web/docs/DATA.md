@@ -12,6 +12,9 @@
 
 | API（需登录 Cookie） | 数据 |
 |---|---|
+| `GET /api/market/limit-up?date=YYYY-MM-DD` | 东财非 ST 涨停、炸板与跌停池，财联社分布，同花顺同日涨停原因。省略日期时跟随最新交易日 |
+| `GET /api/market/limit-up/concepts?codes=` | 最多 12 股的东财当前概念与当日涨幅 |
+| `GET /api/market/popularity` | 同花顺双榜和概念榜、东财人气榜、可选雪球热股、腾讯报价和涨停状态。[计分与刷新口径](../../docs/20261221-涨停监控与多平台人气榜/涨停监控与多平台人气榜-实现与验收-20261221.md) |
 | `GET /api/market/overview` | 三大指数、两市成交额、涨停/炸板/跌停家数、连板/最高板/封板率/炸板率、共振、龙头、题材、可完整计算时的原赚钱/亏钱/周期/风险纪律分析 |
 | `GET /api/market/quotes?codes=` | 最多批量 A 股报价，报价时间、涨跌、OHLC、量额、换手/PE/PB、涨跌停、五档原始价格和手数 |
 | `GET /api/market/kline?code=&period=day|week|month&adjust=qfq|hfq|none&limit=` | 日/周/月 `bars`，区间 1..500；周/月由真实腾讯日 K 聚合（首开末收/区间极值/量额求和，换手率置 null，相对上一个同口径周期计算涨跌），`aggregation` 明示首末周期可能不完整 |

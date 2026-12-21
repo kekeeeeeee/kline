@@ -8,6 +8,7 @@ export interface LiveResult<T> {
   loading: boolean;
   refreshing: boolean;
   updatedAt: number | null;
+  nextRefreshAt?: number;
   refresh: () => void;
   setData: Dispatch<SetStateAction<T | null>>;
 }
@@ -22,9 +23,10 @@ export interface LiveResult<T> {
 export function useLive<T>(
   loader: (signal: AbortSignal) => Promise<T>,
   deps: readonly unknown[],
-  options: { pollMs?: number; enabled?: boolean } = {},
+  options: { pollMs?: number; enabled?: boolean; afterCompletion?: boolean } = {},
 ): LiveResult<T> {
-  const { pollMs = 0, enabled = true } = options;
+  const { pollMs = 0, enabled = true, afterCompletion = false } = options;
+  const [finishedAt, setFinishedAt] = useState<number>();
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<unknown | null>(null);
   const [loading, setLoading] = useState<boolean>(enabled);
@@ -65,12 +67,13 @@ export function useLive<T>(
       setError(err);
     } finally {
       if (seq === seqRef.current) {
+        if (afterCompletion) setFinishedAt(Date.now());
         inFlightRef.current = false;
         setLoading(false);
         setRefreshing(false);
       }
     }
-  }, []);
+  }, [afterCompletion]);
 
   // Query/loader dependencies changed: abort the previous request and start fresh.
   useEffect(() => {
@@ -102,7 +105,10 @@ export function useLive<T>(
     const tick = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') void run(true, false);
     };
-    const timer = window.setInterval(tick, pollMs);
+    // 共享行情缓存从取数完成开始计时，手动刷新后同步重置倒计时。
+    const timer = afterCompletion
+      ? window.setTimeout(tick, Math.max(0, (finishedAt ?? Date.now()) + pollMs - Date.now()))
+      : window.setInterval(tick, pollMs);
     const onVisibility = () => {
       if (document.visibilityState === 'visible') void run(true, false);
     };
@@ -111,13 +117,14 @@ export function useLive<T>(
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [pollMs, enabled, run]);
+  }, [pollMs, enabled, run, afterCompletion, finishedAt]);
 
   const refresh = useCallback(() => {
     void run(false, false);
   }, [run]);
 
-  return { data, error, loading, refreshing, updatedAt, refresh, setData };
+  const nextRefreshAt = finishedAt && pollMs && !refreshing ? finishedAt + pollMs : undefined;
+  return { data, error, loading, refreshing, updatedAt, refresh, setData, nextRefreshAt };
 }
 
 /** true when the browser reports connectivity; UI uses it for a non-blocking banner only. */
