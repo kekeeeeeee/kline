@@ -260,6 +260,7 @@ describe('启动日专项、周期跟踪与退潮判定', () => {
       prevLeaders: [],
     });
 
+    review.association = { primaryName: '精密机械', primaryZtCount: 10, matchedZtCount: 6, overlapPct: 60 };
     const md = renderDailyReviewMarkdown({
       tradeDate: '2026-12-21',
       summary: {
@@ -281,10 +282,15 @@ describe('启动日专项、周期跟踪与退潮判定', () => {
     });
     expect(md).toContain('A 股盘后板块复盘统计（2026-12-21）');
     expect(md).toContain('【启动日】涨停板数 > 1');
+    expect(md).toContain('精密机械');
+    expect(md).toContain('6/10');
+    expect(md).toContain('60%');
 
     const csv = dailyReviewToCsv([review]);
     expect(csv.startsWith('\uFEFF')).toBe(true);
     expect(csv).toContain("'=恶意公式(2板)");
+    expect(csv).toContain('精密机械,10,6,60');
+    expect(dailyReviewToCsv([{ ...review, association: undefined }])).toContain('原有跟踪,,,,');
   });
 });
 
@@ -346,5 +352,24 @@ describe('方案 C：开盘啦主板块归因与收紧东财 F10 兜底', () => 
     };
     const best = pickBestEmOverlapBoard(ztCodes, conceptsByCode, { 海南自贸: 56, 免税概念: 40 });
     expect(best).toEqual({ boardName: '海南自贸', overlap: 3, totalCount: 56 });
+  });
+
+  it('用全部去重涨停股作分母，半数命中才准入，跳过宽泛、超限及未知成分数', () => {
+    const codes = Array.from({ length: 10 }, (_, i) => String(i + 1).padStart(6, '0'));
+    const counts = { 央国企改革: 30, 宽基: 251, 缺失: null, 乙: 250, 甲: 250, 丙: 249 };
+    const pick = (size: number, hits: number, smaller = false) => pickBestEmOverlapBoard(
+      [...codes.slice(0, size), codes[0]],
+      Object.fromEntries(codes.map((c, i) => {
+        const names = ['央国企改革', '宽基', '缺失'];
+        if (i < hits) names.push('乙', '甲', '甲');
+        if (i < hits && smaller) names.push('丙');
+        return [c, names];
+      })),
+      counts,
+    );
+    expect(pick(10, 4)).toBeNull();
+    expect(pick(9, 4)).toBeNull();
+    expect(pick(9, 5)).toEqual({ boardName: '乙', overlap: 5, totalCount: 250 });
+    expect(pick(10, 5, true)?.boardName).toBe('丙');
   });
 });

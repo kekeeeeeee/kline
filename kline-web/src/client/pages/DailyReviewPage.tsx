@@ -115,10 +115,18 @@ function ThemeDetailCard({
           <span className="text-[14px] font-semibold text-terminal-text">{item.themeName}</span>
           <Badge tone={badge.tone}>{badge.label}</Badge>
           <Badge tone={item.isStartDay ? 'up' : 'neutral'}>启动第 {item.dayIndex} 天</Badge>
+          {item.association ? (
+            <>
+              <Badge tone="accent">强关联 {item.association.overlapPct}%</Badge>
+              <span className="num text-[11px] text-terminal-text-2">
+                主板块 {item.association.primaryName} · 启动日命中 {item.association.matchedZtCount}/{item.association.primaryZtCount} 只
+              </span>
+            </>
+          ) : <Badge tone="neutral">原有跟踪</Badge>}
           {item.kplStrength ? <Badge tone="gold">KPL强度 {item.kplStrength}</Badge> : null}
           <span className="num text-[11px] text-terminal-muted">
-            第 {item.cycleNo} 轮 · 启动日 {item.startDate} · 成分 {item.membersCount} 只
-            {memberSourceLabel(item.memberSource) ? `（${memberSourceLabel(item.memberSource)}）` : ''}
+            第 {item.cycleNo} 轮 · 启动日 {item.startDate} · {item.association ? '精准成分' : '成分'} {item.membersCount} 只
+            {!item.association && memberSourceLabel(item.memberSource) ? `（${memberSourceLabel(item.memberSource)}）` : ''}
             {!item.membersComplete ? '（分页截断）' : ''}
           </span>
         </div>
@@ -428,6 +436,7 @@ export function DailyReviewPage() {
   };
 
   const sortedSummaryRows = useMemo(() => report?.fermentedToday ?? [], [report]);
+  const strongRule = report?.summary.minOverlapPct != null;
 
   return (
     <div className="p-4 space-y-3 max-w-[1600px] mx-auto">
@@ -436,17 +445,15 @@ export function DailyReviewPage() {
         <div className="flex flex-wrap items-center gap-2">
           <Flame size={15} className="text-up" />
           <h2 className="text-[14px] font-semibold text-terminal-text">盘后板块复盘与周期跟踪</h2>
-          <Badge tone="up">涨停 &gt; 8 家 · Top {report?.summary.maxNewThemesPerDay ?? 5}</Badge>
-          {report?.summary.attributionSource ? (
-            <Badge tone={report.summary.attributionSource === 'kpl_his' ? 'accent' : 'gold'}>
-              {report.summary.attributionSource === 'kpl_his'
-                ? '开盘啦主归因'
-                : report.summary.attributionSource === 'em_f10_kpl_rank'
-                  ? '强弱榜 + 东财收紧兜底'
-                  : '东财收紧兜底'}
-            </Badge>
+          <Badge tone="up">{strongRule ? '主板块' : ''}涨停 &gt; 8 家 · Top {report?.summary.maxNewThemesPerDay ?? 5}</Badge>
+          {strongRule ? (
+            <>
+              <Badge tone="accent">强关联 ≥ {report?.summary.minOverlapPct}%</Badge>
+              <Badge tone="neutral">成分 ≤ {report?.summary.maxConstituents} 只</Badge>
+            </>
+          ) : report?.summary.attributionSource ? (
+            <Badge tone="neutral">{report.summary.attributionLabel ?? '原有跟踪'}</Badge>
           ) : null}
-          <Badge tone="neutral">兜底成分 ≤ {report?.summary.maxConstituents ?? 250} 只</Badge>
           <Badge tone="gold">每个交易日 15:15 自动生成</Badge>
           {report?.fetchedAt ? (
             <span className="num text-[11px] text-terminal-muted">更新于 {fmtDateTime(report.fetchedAt)}</span>
@@ -561,7 +568,7 @@ export function DailyReviewPage() {
               </div>
             </div>
             <div className="rounded border border-terminal-border bg-terminal-panel p-2.5">
-              <div className="text-[11px] text-terminal-muted">今日发酵板块(&gt;8板)</div>
+              <div className="text-[11px] text-terminal-muted">今日发酵（涨停 &gt; 8 家）</div>
               <div className="num text-[18px] font-bold tone-up mt-0.5">{report.summary.fermentedCount}</div>
             </div>
             <div className="rounded border border-terminal-border bg-terminal-panel p-2.5">
@@ -581,8 +588,8 @@ export function DailyReviewPage() {
                 {report.summary.attributionSource === 'kpl_his' ? '开盘啦归因覆盖' : 'F10 概念覆盖'}
               </div>
               <div className="num text-[14px] font-semibold text-terminal-text mt-0.5">
-                {report.summary.conceptCoveredZt}/{report.summary.conceptTotalZt}
-                {report.summary.conceptTruncated ? ' (截断)' : ''}
+                {report.summary.conceptCoveredZt ?? '—'}/{report.summary.conceptTotalZt}
+                {!strongRule && report.summary.conceptTruncated ? ' (截断)' : ''}
               </div>
             </div>
           </div>
@@ -770,7 +777,7 @@ export function DailyReviewPage() {
 
               {report.trackedThemes.length === 0 ? (
                 <div className="rounded border border-terminal-border bg-terminal-panel p-6 text-center text-[12px] text-terminal-muted">
-                  当日无活跃跟踪板块。若某概念涨停家数大于 8 家将自动纳入跟踪并持续至退潮。
+                  当日暂无跟踪板块。
                 </div>
               ) : (
                 <div className="space-y-2.5">

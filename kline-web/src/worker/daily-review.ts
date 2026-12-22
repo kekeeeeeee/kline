@@ -15,7 +15,6 @@ import {
   INDEX_DEFS,
   fetchCoreThemeSnapshot,
   fetchKaipanlaHisDaBanList,
-  fetchKaipanlaPlateStocks,
   fetchKaipanlaZhiShuRanking,
   fetchPoolsViaStore,
   fetchTencentKline,
@@ -176,6 +175,87 @@ function memberRowToBaseline(row: MemberRow): R.ThemeMemberBaseline {
   };
 }
 
+type StrongTheme = {
+  themeName: string;
+  primary: R.FermentedThemeCandidate;
+  totalCount: number;
+  overlap: number;
+  matchedCodes: Set<string>;
+};
+
+/** 同一概念只开一个周期。先比较未舍入的重合度，再沿用主板块排序。 */
+async function resolveStrongThemes(
+  primaries: R.FermentedThemeCandidate[],
+  errors: string[],
+  filtered: R.FilteredBroadTheme[],
+): Promise<{ candidates: StrongTheme[]; truncated: boolean }> {
+  const empty = { candidates: [], truncated: false };
+  if (!primaries.length) return empty;
+  let snapshot;
+  try {
+    snapshot = await fetchCoreThemeSnapshot(primaries.flatMap((p) => p.ztStocks));
+  } catch {
+    errors.push('东财 F10 精准概念获取失败，暂停新增，数据恢复后可重算');
+    return empty;
+  }
+  if (snapshot.truncated) {
+    errors.push('东财 F10 精准概念分页截断，暂停新增，数据恢复后可重算');
+    return { candidates: [], truncated: true };
+  }
+
+  const matches = [];
+  const rawCounts = new Map<string, number>();
+  for (const primary of primaries) {
+    const codes = primary.ztStocks.map((s) => s.code);
+    if (codes.some((code) => !Object.hasOwn(snapshot.map, code.slice(0, 6)))) {
+      errors.push(`「${primary.themeName}」涨停股的 F10 映射不完整，已跳过新增`);
+      continue;
+    }
+    const overlaps = R.collectEmOverlaps(codes, snapshot.map);
+    for (const [name, hits] of overlaps) rawCounts.set(name, (rawCounts.get(name) ?? 0) + hits);
+    matches.push({ primary, codes });
+  }
+  // 各主板块共享查询预算。先查命中多的概念，避免按上游返回顺序截断。
+  const names = [...rawCounts.keys()].sort((a, b) => rawCounts.get(b)! - rawCounts.get(a)! || a.localeCompare(b));
+  const totals = await fetchThemeMemberCounts(names.slice(0, R.REVIEW_THRESHOLDS.maxSizeChecks));
+  for (const [themeName, rawZtCount] of rawCounts) {
+    const total = totals[themeName];
+    if (total == null || total < rawZtCount) {
+      errors.push(`「${themeName}」F10 总成分数无法确认，已跳过新增`);
+      totals[themeName] = null;
+    } else if (total > R.REVIEW_THRESHOLDS.maxEmConstituents) {
+      filtered.push({ themeName, rawZtCount, memberTotalCount: total, reason: '成分超过上限' });
+    }
+  }
+  const winners = new Map<string, StrongTheme>();
+  for (const { primary, codes } of matches) {
+    const best = R.pickBestEmOverlapBoard(codes, snapshot.map, totals);
+    if (!best) continue;
+    const prev = winners.get(best.boardName);
+    if (prev && prev.overlap * primary.ztCount >= best.overlap * prev.primary.ztCount) continue;
+    const matchedCodes = new Set(codes.filter((code) => snapshot.map[code.slice(0, 6)].includes(best.boardName)));
+    winners.set(best.boardName, {
+      themeName: best.boardName, primary, totalCount: best.totalCount, overlap: best.overlap, matchedCodes,
+    });
+  }
+  const candidates = [...winners.values()].sort((a, b) => primaries.indexOf(a.primary) - primaries.indexOf(b.primary));
+  return { candidates, truncated: false };
+}
+
+/** 启动日锁定的主板块证据在落库前和历史回读时保持相同口径。 */
+function withAttribution(item: R.ThemeDailyReviewItem, meta?: R.ThemeAttributionMeta): R.ThemeDailyReviewItem {
+  if (!meta) return item;
+  return {
+    ...item,
+    attributionSource: meta.source,
+    association: meta.association,
+    kplStrength: meta.kplStrength ?? null,
+    memberTotalCount: meta.memberTotalCount ?? null,
+    rawZtCount: meta.rawZtCount ?? null,
+    memberSource: meta.memberSource ?? null,
+  };
+}
+
 function prevLeadersFromItem(item: R.ThemeDailyReviewItem | null): R.PrevLeaderRef[] {
   if (!item) return [];
   const refs: R.PrevLeaderRef[] = [];
@@ -268,19 +348,7 @@ export async function loadSavedDailyReview(
   const parsedSummary = parseJsonSafe<Partial<R.DailyReviewSummary>>(run.summary_json, {});
   const metaByCycle = parsedSummary.themeMetaByCycle ?? {};
 
-  const hydratedTracked = trackedThemes.map((item) => {
-    const meta = metaByCycle[item.cycleId];
-    if (!meta) return item;
-    return {
-      ...item,
-      attributionSource: meta.source,
-      kplStrength: meta.kplStrength ?? null,
-      memberTotalCount: meta.memberTotalCount ?? null,
-      rawZtCount: meta.rawZtCount ?? null,
-      memberSource: meta.memberSource ?? null,
-    };
-  });
-
+  const hydratedTracked = trackedThemes.map((item) => withAttribution(item, metaByCycle[item.cycleId]));
   const fermentedToday = hydratedTracked
     .filter((item) => item.ztCount > R.REVIEW_THRESHOLDS.startZtExclusive)
     .sort(
@@ -415,7 +483,7 @@ export async function runDailyReviewJob(
   const zbPool = zbRaw ? M.cleanPool(zbRaw) : [];
   const dtPool = dtRaw ? M.cleanPool(dtRaw) : [];
 
-  // 3. 方案 C 板块归因：优先开盘啦 apphis 单一主板块；未归档时切 apphq 强弱榜 + 东财 F10 收紧兜底
+  // 3. 主板块归因只能来自当日开盘啦涨停池，强弱榜仅作排序及参考。
   const [kplDabanSettled, kplHisRankSettled] = await Promise.allSettled([
     fetchKaipanlaHisDaBanList(tradeDate),
     fetchKaipanlaZhiShuRanking(tradeDate),
@@ -434,105 +502,36 @@ export async function runDailyReviewJob(
     }
   }
 
-  let conceptMap: Record<string, string[]> = {};
-  let conceptCovered = 0;
-  let conceptTruncated = false;
-  let attributionSource: R.AttributionSource = 'kpl_his';
-  let attributionLabel = '开盘啦主板块归因（apphis）';
-  let filteredBroadThemes: R.FilteredBroadTheme[] = [];
-  let fermentedCandidates: R.FermentedThemeCandidate[] = [];
-
-  if (kplDaban.ok && kplDaban.items.length > 0) {
-    const kplRes = R.aggregateKplPrimaryThemes(
-      ztPool,
-      kplDaban.items,
-      kplRankings,
-      R.REVIEW_THRESHOLDS.startZtExclusive,
-    );
-    fermentedCandidates = kplRes.candidates;
-    conceptCovered = kplRes.coveredZt;
-    filteredBroadThemes = kplRes.filteredBroadThemes;
-    attributionSource = 'kpl_his';
-    attributionLabel = '开盘啦主板块归因（apphis）';
-  } else {
-    errors.push(`开盘啦历史涨停池暂未归档或不可用（${tradeDate}），已切换至收紧后的东财 F10 兜底`);
-    try {
-      const snap = await fetchCoreThemeSnapshot(ztPool);
-      conceptMap = snap.map;
-      conceptTruncated = snap.truncated;
-      if (snap.truncated) errors.push('东财 F10 精准概念分页被截断，部分涨停股概念可能未完整返回');
-    } catch (err) {
-      errors.push(safeErrorText(err, '东财 F10 精准概念抓取失败，今日新发酵板块可能遗漏'));
-    }
-
-    // 仅对原始涨停 >= 5 且非黑名单的候选板查询总成分数，控制 Worker 子请求开销
-    const rawBoardCounts = new Map<string, Set<string>>();
-    for (const s of ztPool) {
-      const c6 = s.code.split('.')[0] ?? s.code;
-      for (const raw of conceptMap[c6] ?? []) {
-        const name = raw.trim();
-        if (!name || R.REVIEW_BROAD_BOARDS.has(name) || M.AUCTION_NOISE_BOARDS.has(name)) continue;
-        let set = rawBoardCounts.get(name);
-        if (!set) {
-          set = new Set<string>();
-          rawBoardCounts.set(name, set);
-        }
-        set.add(s.code);
-      }
-    }
-    const boardNamesToCheck = [...rawBoardCounts.entries()]
-      .filter(([, set]) => set.size >= R.REVIEW_THRESHOLDS.minEmRawZtForSizeCheck)
-      .sort((a, b) => b[1].size - a[1].size || (a[0] < b[0] ? -1 : 1))
-      .slice(0, R.REVIEW_THRESHOLDS.maxSizeChecks)
-      .map(([name]) => name);
-
-    const totalCountByBoard = await fetchThemeMemberCounts(boardNamesToCheck);
-    const emRes = R.aggregateTightenedEmThemes({
-      ztPool,
-      conceptsByCode: conceptMap,
-      totalCountByBoard,
-      kplRankings,
-      minZtExclusive: R.REVIEW_THRESHOLDS.startZtExclusive,
-      maxConstituents: R.REVIEW_THRESHOLDS.maxEmConstituents,
-    });
-    fermentedCandidates = emRes.candidates;
-    attributionSource = emRes.attributionSource;
-    attributionLabel =
-      attributionSource === 'em_f10_kpl_rank'
-        ? '开盘啦实时强弱榜 + 东财 F10 收紧兜底'
-        : '东财 F10 收紧兜底（单股主归因 + 成分≤250）';
-    conceptCovered = emRes.coveredZt;
-    filteredBroadThemes = emRes.filteredBroadThemes;
+  const primaryResult = kplDaban.ok && kplDaban.items.length > 0
+    ? R.aggregateKplPrimaryThemes(ztPool, kplDaban.items, kplRankings)
+    : null;
+  const conceptCovered = primaryResult?.coveredZt ?? null;
+  const filteredBroadThemes = primaryResult?.filteredBroadThemes ?? [];
+  const attributionLabel = '开盘啦主板块 × 东财 F10 精准概念' + (isLatestTradingDay ? '' : '（按当前快照回溯）');
+  if (!primaryResult || (ztPool.length > 0 && !conceptCovered)) {
+    errors.push(`开盘啦主板块未归档或无有效归因（${tradeDate}），暂停新增，归档后可重算`);
   }
 
-  // 读取上一交易日的 themeMetaByCycle，保留存量活跃周期的归因/成分元信息
-  const themeMetaByCycle: Record<string, R.ThemeAttributionMeta> = {};
-  const prevRun = await env.DB.prepare(
-    "SELECT summary_json FROM daily_review_runs WHERE trade_date < ? AND status IN ('ok','partial') ORDER BY trade_date DESC LIMIT 1",
-  )
-    .bind(tradeDate)
-    .first<{ summary_json: string }>();
-  if (prevRun) {
-    const prevSummary = parseJsonSafe<Partial<R.DailyReviewSummary>>(prevRun.summary_json, {});
-    if (prevSummary.themeMetaByCycle) {
-      Object.assign(themeMetaByCycle, prevSummary.themeMetaByCycle);
-    }
-  }
-
-  // 4. 读取当前所有未退潮周期（若为重跑同一天，先包含 start_date === tradeDate 的周期与此前活跃周期）
+  // 历史重算包含当日退潮的周期，后续已推进的周期只重算当日明细。
   const activeCyclesRows = await env.DB.prepare(
-    "SELECT * FROM theme_cycles WHERE status IN ('starting','active') AND start_date <= ? ORDER BY start_date ASC",
-  )
-    .bind(tradeDate)
-    .all<CycleRow>();
-
-  const existingCyclesByName = new Map<string, CycleRow>();
-  for (const row of activeCyclesRows.results) {
-    // 若重跑某历史日，忽略在该日之后才开始、或把该日作为启动日的正常纳入
-    existingCyclesByName.set(row.theme_name, row);
+    `SELECT * FROM theme_cycles WHERE start_date <= ? AND (status IN ('starting','active') OR end_date >= ?)
+     ORDER BY start_date ASC`,
+  ).bind(tradeDate, tradeDate).all<CycleRow>();
+  // 从各自启动日读取锁定证据。补跑的周期可能从未出现在上一份摘要中。
+  const themeMetaByCycle: Record<string, R.ThemeAttributionMeta> = {};
+  const startDates = [...new Set(activeCyclesRows.results.map((row) => row.start_date))];
+  if (startDates.length) {
+    const runs = await env.DB.prepare(
+      `SELECT trade_date, summary_json FROM daily_review_runs WHERE trade_date IN (${startDates.map(() => '?').join(',')})`,
+    ).bind(...startDates).all<{ trade_date: string; summary_json: string }>();
+    const byDate = new Map(runs.results.map((run) => [run.trade_date,
+      parseJsonSafe<Partial<R.DailyReviewSummary>>(run.summary_json, {}).themeMetaByCycle]));
+    for (const row of activeCyclesRows.results) {
+      const meta = byDate.get(row.start_date)?.[row.id];
+      if (meta) themeMetaByCycle[row.id] = meta;
+    }
   }
-
-  // 检查这些板块在本轮中如果已是同一天重跑，保留其 cycle 记录；新发酵板块如果不在活跃池中则开启新一轮周期
+  const existingCyclesByName = new Set(activeCyclesRows.results.map((row) => row.theme_name));
   const nowMs = Date.now();
   const cyclesToProcess: Array<{
     cycle: CycleRow;
@@ -560,140 +559,78 @@ export async function runDailyReviewJob(
     cyclesToProcess.push({ cycle: row, isNewStart: false, members, prevLeaders });
   }
 
-  // 限制单日新启动上限（Top 5）与总活跃跟踪数，避免宽泛发散和 Worker 子请求超限
-  const candidatesToStart = fermentedCandidates.filter((c) => !existingCyclesByName.has(c.themeName));
-  const remainingSlots = Math.max(0, MAX_ACTIVE_THEMES_PER_RUN - cyclesToProcess.length);
-  const startLimit = Math.min(MAX_NEW_START_THEMES_PER_DAY, remainingSlots);
-  if (candidatesToStart.length > startLimit) {
-    errors.push(`当日新发酵板块共 ${candidatesToStart.length} 个，按 Top ${MAX_NEW_START_THEMES_PER_DAY} 与跟踪上限本轮仅新增 ${startLimit} 个`);
+  // 按细分概念去重后才占名额。同日已启动的周期计入当日上限，数据不全的候选顺延。
+  const startedToday = activeCyclesRows.results.filter((row) => row.start_date === tradeDate);
+  const lockedPrimaries = new Set(startedToday.map((row) => themeMetaByCycle[row.id]?.association?.primaryName));
+  const primaries = (primaryResult?.candidates ?? []).filter((p) => !lockedPrimaries.has(p.themeName));
+  const { candidates, truncated: conceptTruncated } = await resolveStrongThemes(primaries, errors, filteredBroadThemes);
+  // 补跑新周期会延续到当前，为后续已启动的周期保留容量并避免同名重叠。
+  let occupied = cyclesToProcess.length;
+  if (!isLatestTradingDay && candidates.length) {
+    const later = await env.DB.prepare(
+      'SELECT theme_name, start_date, end_date FROM theme_cycles WHERE start_date > ? ORDER BY start_date',
+    ).bind(tradeDate).all<Pick<CycleRow, 'theme_name' | 'start_date' | 'end_date'>>();
+    let ends = activeCyclesRows.results.map((row) => row.end_date);
+    for (const row of later.results) {
+      existingCyclesByName.add(row.theme_name);
+      ends = ends.filter((end) => !end || end >= row.start_date);
+      ends.push(row.end_date);
+      occupied = Math.max(occupied, ends.length);
+    }
   }
-
-  for (const cand of candidatesToStart.slice(0, startLimit)) {
-    // 若该板块名称在当前日期曾于同日重跑并被标记为 faded，复用同 start_date 记录
-    const sameDayExisting = await env.DB.prepare('SELECT * FROM theme_cycles WHERE theme_name = ? AND start_date = ? LIMIT 1')
-      .bind(cand.themeName, tradeDate)
-      .first<CycleRow>();
-
-    if (sameDayExisting) {
-      themeMetaByCycle[sameDayExisting.id] = {
-        source: cand.attributionSource ?? attributionSource,
-        plateId: cand.plateId ?? null,
-        kplStrength: cand.kplStrength ?? null,
-        memberTotalCount: cand.memberTotalCount ?? themeMetaByCycle[sameDayExisting.id]?.memberTotalCount ?? null,
-        rawZtCount: cand.rawZtCount ?? cand.ztCount,
-        memberSource: themeMetaByCycle[sameDayExisting.id]?.memberSource ?? null,
-      };
-      const memberRows = await env.DB.prepare('SELECT * FROM theme_cycle_members WHERE cycle_id = ?')
-        .bind(sameDayExisting.id)
-        .all<MemberRow>();
-      cyclesToProcess.push({
-        cycle: sameDayExisting,
-        isNewStart: false,
-        members: memberRows.results.map(memberRowToBaseline),
-        prevLeaders: [],
-      });
+  const startLimit = Math.max(0, Math.min(
+    MAX_NEW_START_THEMES_PER_DAY - startedToday.length,
+    MAX_ACTIVE_THEMES_PER_RUN - occupied,
+  ));
+  let added = 0;
+  for (const cand of candidates) {
+    if (existingCyclesByName.has(cand.themeName)) continue;
+    if (added >= startLimit) {
+      errors.push(`达到单日新增或活跃跟踪上限，本轮新增 ${added} 个强关联概念`);
+      break;
+    }
+    let fetched;
+    try {
+      fetched = await fetchThemeMembers(cand.themeName);
+    } catch {
+      errors.push(`「${cand.themeName}」F10 精准成分获取失败，已跳过新增`);
       continue;
     }
-
+    const memberNameByCode = new Map<string, string>();
+    for (const m of fetched.items) {
+      const parsed = M.parseSecurityCode(m.code6);
+      if (parsed.ok && !M.isStName(m.name)) memberNameByCode.set(parsed.value.code, m.name);
+    }
+    // 名单和映射来自两次请求，分页缺行或交集变化时不能用主板块涨停股补齐。
+    const consistent = cand.primary.ztStocks.every((s) => memberNameByCode.has(s.code) === cand.matchedCodes.has(s.code));
+    if (!fetched.complete || fetched.items.length !== cand.totalCount || !consistent) {
+      errors.push(`「${cand.themeName}」F10 成分不完整或与启动日映射不一致，已跳过新增`);
+      continue;
+    }
     const maxCycleRow = await env.DB.prepare('SELECT MAX(cycle_no) AS max_no FROM theme_cycles WHERE theme_name = ?')
       .bind(cand.themeName)
       .first<{ max_no: number | null }>();
     const cycleNo = Number(maxCycleRow?.max_no ?? 0) + 1;
     const cycleId = randomUUID();
-
-    // 三级成分解析：1) 东财精确板名 → 2) 按涨停股重合度映射（如「海南」→「海南自贸」）→ 3) 开盘啦核心股池 → 兜底含当日涨停股
-    let membersComplete = false;
-    let memberSource: R.MemberSourceKind = 'zt_only';
-    let resolvedMemberTotal: number | null = cand.memberTotalCount ?? null;
-    const memberNameByCode = new Map<string, string>();
-    try {
-      const fetched = await fetchThemeMembers(cand.themeName);
-      if (fetched.items.length > 0) {
-        membersComplete = fetched.complete;
-        memberSource = 'em_exact';
-        resolvedMemberTotal = fetched.items.length;
-        for (const m of fetched.items) {
-          const parsed = M.parseSecurityCode(m.code6);
-          if (parsed.ok && !M.isStName(m.name)) {
-            memberNameByCode.set(parsed.value.code, m.name);
-          }
-        }
-      }
-    } catch (err) {
-      errors.push(safeErrorText(err, `拉取「${cand.themeName}」东财精确成分失败，尝试重合度映射`));
-    }
-
-    if (memberNameByCode.size === 0 && cand.attributionSource === 'kpl_his' && cand.ztStocks.length > 0) {
-      try {
-        const overlapSnap = await fetchCoreThemeSnapshot(cand.ztStocks);
-        const overlapBoards = new Set<string>();
-        for (const list of Object.values(overlapSnap.map)) {
-          for (const b of list) {
-            if (!R.REVIEW_BROAD_BOARDS.has(b) && !M.AUCTION_NOISE_BOARDS.has(b)) overlapBoards.add(b);
-          }
-        }
-        const overlapCounts = await fetchThemeMemberCounts([...overlapBoards].slice(0, 20));
-        const best = R.pickBestEmOverlapBoard(
-          cand.ztStocks.map((z) => z.code),
-          overlapSnap.map,
-          overlapCounts,
-        );
-        if (best) {
-          const mapped = await fetchThemeMembers(best.boardName);
-          if (mapped.items.length > 0) {
-            membersComplete = mapped.complete;
-            memberSource = 'em_overlap';
-            resolvedMemberTotal = best.totalCount ?? mapped.items.length;
-            for (const m of mapped.items) {
-              const parsed = M.parseSecurityCode(m.code6);
-              if (parsed.ok && !M.isStName(m.name)) {
-                memberNameByCode.set(parsed.value.code, m.name);
-              }
-            }
-          }
-        }
-      } catch {
-        // 重合度映射失败继续回退开盘啦核心股池
-      }
-    }
-
-    if (memberNameByCode.size === 0 && cand.plateId) {
-      try {
-        const core = await fetchKaipanlaPlateStocks(cand.plateId, tradeDate);
-        if (core && core.length > 0) {
-          memberSource = 'kpl_core';
-          membersComplete = false;
-          resolvedMemberTotal = core.length;
-          for (const m of core) {
-            const parsed = M.parseSecurityCode(m.code6);
-            if (parsed.ok && !M.isStName(m.name)) {
-              memberNameByCode.set(parsed.value.code, m.name);
-            }
-          }
-        }
-      } catch {
-        // 兜底为当日涨停股
-      }
-    }
-
-    for (const z of cand.ztStocks) {
-      if (!memberNameByCode.has(z.code)) memberNameByCode.set(z.code, z.name);
-    }
-    if (memberSource === 'zt_only' && memberNameByCode.size > 0) {
-      membersComplete = false;
-    }
-
+    const primary = cand.primary;
     themeMetaByCycle[cycleId] = {
-      source: cand.attributionSource ?? attributionSource,
-      plateId: cand.plateId ?? null,
-      kplStrength: cand.kplStrength ?? null,
-      memberTotalCount: resolvedMemberTotal,
-      rawZtCount: cand.rawZtCount ?? cand.ztCount,
-      memberSource,
+      source: 'kpl_his',
+      plateId: primary.plateId,
+      kplStrength: primary.kplStrength,
+      memberTotalCount: cand.totalCount,
+      rawZtCount: primary.ztCount,
+      memberSource: cand.themeName === primary.themeName ? 'em_exact' : 'em_overlap',
+      association: {
+        primaryName: primary.themeName,
+        primaryZtCount: primary.ztCount,
+        matchedZtCount: cand.overlap,
+        overlapPct: M.roundTo(cand.overlap * 100 / primary.ztCount, 2),
+      },
     };
+    added++;
 
-    // 计算启动日成分股的涨幅基准（身位板需要回溯自身首板日前收价，其余取启动日前收价）
-    const ztByCode = new Map(cand.ztStocks.map((z) => [z.code, z]));
+    // 细分概念可能包含其他主板块的涨停股，基准价和启动涨停数均以全池与锁定成分的交集为准。
+    const ztByCode = new Map(ztPool.filter((s) => memberNameByCode.has(s.code)).map((s) => [s.code, s]));
     const allMemberCodes = [...memberNameByCode.keys()];
     const multiBoardRefs: Array<{ code: string; ref: M.SecurityRef; boards: number }> = [];
     for (const code of allMemberCodes) {
@@ -777,13 +714,13 @@ export async function runDailyReviewJob(
       cycle_no: cycleNo,
       start_date: tradeDate,
       start_prev_date: tradePrevDate,
-      start_zt_count: cand.ztCount,
+      start_zt_count: ztByCode.size,
       day_index: 1,
       status: 'starting',
       last_trade_date: tradeDate,
       end_date: null,
       fade_reason: null,
-      members_complete: membersComplete ? 1 : 0,
+      members_complete: 1,
       members_count: baselines.length,
       created_at: nowMs,
       updated_at: nowMs,
@@ -894,6 +831,15 @@ export async function runDailyReviewJob(
   const dbStatements: D1PreparedStatement[] = [];
 
   for (const entry of cyclesToProcess) {
+    // 复用已确认的退潮日统计，防止行情缺失导致重新激活或覆盖已核实的跌停数。
+    if (entry.cycle.end_date === tradeDate && entry.cycle.status === 'faded') {
+      const archived = await env.DB.prepare('SELECT * FROM theme_daily_stats WHERE cycle_id = ? AND trade_date = ?')
+        .bind(entry.cycle.id, tradeDate).first<DailyStatRow>();
+      if (archived) {
+        builtItems.push(dailyRowToItem(archived, entry.cycle));
+        continue;
+      }
+    }
     const dayIndex = R.computeCycleDayIndex(entry.cycle.start_date, tradeDate, calendar, entry.cycle.day_index);
     const item = R.buildThemeDailyReview({
       cycleId: entry.cycle.id,
@@ -936,22 +882,15 @@ export async function runDailyReviewJob(
           nowMs,
         ),
       );
-      for (const m of entry.members) {
-        dbStatements.push(
-          env.DB.prepare(
-            `INSERT INTO theme_cycle_members (cycle_id, code, name, base_kind, start_day_boards, origin_first_board_date, base_date, base_price)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(cycle_id, code) DO UPDATE SET
-               name = excluded.name,
-               base_kind = excluded.base_kind,
-               start_day_boards = excluded.start_day_boards,
-               origin_first_board_date = excluded.origin_first_board_date,
-               base_date = excluded.base_date,
-               base_price = excluded.base_price`,
-          ).bind(entry.cycle.id, m.code, m.name, m.baseKind, m.startDayBoards, m.originFirstBoardDate, m.baseDate, m.basePrice)
-        );
-      }
-    } else {
+      // 一个周期最多 250 只成分用一条语句写入，和周期、统计、启动证据合并成一次 D1 原子批处理。
+      dbStatements.push(env.DB.prepare(
+        `INSERT INTO theme_cycle_members (cycle_id, code, name, base_kind, start_day_boards, origin_first_board_date, base_date, base_price)
+         SELECT ?, json_extract(value, '$.code'), json_extract(value, '$.name'), json_extract(value, '$.baseKind'),
+                json_extract(value, '$.startDayBoards'), json_extract(value, '$.originFirstBoardDate'),
+                json_extract(value, '$.baseDate'), json_extract(value, '$.basePrice')
+         FROM json_each(?)`,
+      ).bind(entry.cycle.id, JSON.stringify(entry.members)));
+    } else if (entry.cycle.last_trade_date <= tradeDate) {
       dbStatements.push(
         env.DB.prepare(
           `UPDATE theme_cycles
@@ -1019,23 +958,7 @@ export async function runDailyReviewJob(
     );
   }
 
-  // 分批提交 D1（每批最多 80 条语句，遵守 D1 batch 稳妥上限）
-  for (let i = 0; i < dbStatements.length; i += 80) {
-    await env.DB.batch(dbStatements.slice(i, i + 80));
-  }
-
-  const hydratedBuilt = builtItems.map((item) => {
-    const meta = themeMetaByCycle[item.cycleId];
-    if (!meta) return item;
-    return {
-      ...item,
-      attributionSource: meta.source,
-      kplStrength: meta.kplStrength ?? null,
-      memberTotalCount: meta.memberTotalCount ?? null,
-      rawZtCount: meta.rawZtCount ?? null,
-      memberSource: meta.memberSource ?? null,
-    };
-  });
+  const hydratedBuilt = builtItems.map((item) => withAttribution(item, themeMetaByCycle[item.cycleId]));
   const sortedTracked = R.sortThemeDailyItems(hydratedBuilt);
   const fermentedToday = sortedTracked
     .filter((item) => item.ztCount > R.REVIEW_THRESHOLDS.startZtExclusive)
@@ -1060,7 +983,8 @@ export async function runDailyReviewJob(
     conceptCoveredZt: conceptCovered,
     conceptTotalZt: ztPool.length,
     conceptTruncated,
-    attributionSource,
+    attributionSource: 'kpl_his',
+    minOverlapPct: R.REVIEW_THRESHOLDS.minOverlapPct,
     attributionLabel,
     kplTopPlates: kplRankings.slice(0, 8),
     filteredBroadThemes: filteredBroadThemes.slice(0, 15),
@@ -1081,7 +1005,7 @@ export async function runDailyReviewJob(
   const runStatus: R.ReviewRunStatus = uniqueErrs.length > 0 ? 'partial' : 'ok';
   const asOf = indexQuoteTime ?? M.dailyAsOf(tradeDate);
 
-  await env.DB.prepare(
+  const saveRun = env.DB.prepare(
     `INSERT INTO daily_review_runs (trade_date, status, trigger_source, summary_json, markdown, errors_json, as_of, fetched_at, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(trade_date) DO UPDATE SET
@@ -1105,8 +1029,8 @@ export async function runDailyReviewJob(
       fetchedAt,
       nowMs,
       nowMs,
-    )
-    .run();
+    );
+  await env.DB.batch([...dbStatements, saveRun]);
 
   const saved = await loadSavedDailyReview(env, tradeDate);
   return { ok: true, tradeDate, report: saved, errors: uniqueErrs };

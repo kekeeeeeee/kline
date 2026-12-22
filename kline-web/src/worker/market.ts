@@ -358,16 +358,17 @@ export async function fetchCoreThemeSnapshot(stocks: readonly { code: string }[]
         if (!M.isRecord(row)) continue;
         const code = typeof row.SECURITY_CODE === 'string' ? row.SECURITY_CODE.trim() : '';
         const name = typeof row.BOARD_NAME === 'string' ? row.BOARD_NAME.trim() : '';
-        if (!/^\d{6}$/.test(code) || !name || M.AUCTION_NOISE_BOARDS.has(name)) continue;
-        const bucket = map[code] ?? [];
-        if (!bucket.includes(name)) bucket.push(name);
-        map[code] = bucket;
+        if (!/^\d{6}$/.test(code) || !name) continue;
+        // 仅返回噪声标签也表示收到过该股映射。复盘按空集合计入分母，竞价覆盖仍只计有效概念。
+        const bucket = map[code] ??= [];
+        if (!M.AUCTION_NOISE_BOARDS.has(name) && !bucket.includes(name)) bucket.push(name);
       }
       if (rows.length === 0 || page >= pages) break;
     }
     if (pages > fetched) anyTruncated = true;
   }
-  return { map, coveredStocks: Object.keys(map).length, pagesFetched: totalPagesFetched, truncated: anyTruncated };
+  const coveredStocks = Object.values(map).filter((names) => names.length > 0).length;
+  return { map, coveredStocks, pagesFetched: totalPagesFetched, truncated: anyTruncated };
 }
 
 export async function fetchThemeMemberCounts(boardNames: readonly string[]): Promise<Record<string, number | null>> {
