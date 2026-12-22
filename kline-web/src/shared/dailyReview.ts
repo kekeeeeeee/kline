@@ -2,7 +2,7 @@
  * 盘后板块复盘与生命周期跟踪的共享类型与纯函数。
  *
  * 业务口径（按用户约定固化）：
- * 1. 新周期按开盘啦单股主板块唯一归属分组；开盘啦无有效归因时，东财精准概念按单股择优兜底。
+ * 1. 新周期仅按开盘啦涨停明细的单股主板块唯一归属分组；来源不可用时不新增周期。
  * 2. 区间涨幅起点：
  *    - 启动日为首板（boards === 1）或启动日未涨停的成分股：从板块启动日算起（基准价为启动日前一交易日收盘价）。
  *    - 启动日为身位板（boards >= 2）：从该身位板自身连板的首板日算起（基准价为该首板日前一交易日收盘价）。
@@ -32,6 +32,9 @@ import {
 /* 口径常量                                                             */
 /* ------------------------------------------------------------------ */
 
+/** 规则变更后，旧日报在首次读取时重新核验归属与跟踪名单。 */
+export const REVIEW_RULES_VERSION = '20261222-kpl-only';
+
 export const REVIEW_THRESHOLDS = {
   /** 板块启动涨停家数下限（严格大于，即 >= 9 家）。 */
   startZtExclusive: 8,
@@ -47,19 +50,10 @@ export const REVIEW_THRESHOLDS = {
   fadeLeaderDrop20cmPct: -10,
   /** 龙头大跌阈值：北交所 30cm（%）。 */
   fadeLeaderDrop30cmPct: -12,
-  /** 历史强关联映射采用未取整比例，保留原有纯函数的复算口径。 */
-  minOverlapPct: 50,
-  minOverlapStocks: 2,
-  /** 东财 F10 兜底概念总成分上限（含边界）。 */
-  maxEmConstituents: 250,
-  /** 单日新启动板块上限（Top 5）。 */
-  maxNewStartThemesPerDay: 5,
+  /** 单日新启动板块上限。全局活跃周期另限 5 个。 */
+  maxNewStartThemesPerDay: 3,
   /** 今日最发酵板块展示上限（Top 5）。 */
   maxFermentedDisplay: 5,
-  /** 东财兜底查成分数前的最小原始涨停数。 */
-  minEmRawZtForSizeCheck: 5,
-  /** 单次复盘查询概念总成分数的请求预算。 */
-  maxSizeChecks: 25,
 } as const;
 
 /**
@@ -135,6 +129,8 @@ export type ThemeAssociation = {
 };
 
 export type ThemeAttributionMeta = {
+  /** 存量周期实际应用收紧名单的交易日。 */
+  tightenedAt?: string;
   /** 存量周期收紧后锁定的有效成员；原成员表保留基准价和历史报告口径。 */
   lockedCodes?: string[];
   /** 当日报告对应的成员数，避免历史统计混用收紧后的名单。 */
@@ -297,6 +293,7 @@ export type ThemeCycleSummary = {
 };
 
 export type DailyReviewSummary = {
+  rulesVersion?: string;
   tradeDate: string;
   marketZtCount: number | null;
   marketZbCount: number | null;
@@ -307,9 +304,9 @@ export type DailyReviewSummary = {
   newStartedCount: number;
   /** 今日仍处于持续跟踪中的板块数（starting + active）。 */
   activeTrackedCount: number;
-  /** 今日确认退潮的板块数。 */
+  /** 今日自然退潮或因活跃上限而归档的板块数。 */
   fadedTodayCount: number;
-  /** F10 精准概念或开盘啦主板块对当日涨停股的覆盖情况。 */
+  /** 开盘啦单股主板块对当日涨停股的覆盖情况。 */
   conceptCoveredZt: number | null;
   conceptTotalZt: number;
   conceptTruncated: boolean;
@@ -561,192 +558,6 @@ export function aggregateKplPrimaryThemes(
     );
 
   return { candidates, coveredZt, filteredBroadThemes };
-}
-
-/**
- * 方案 C 兜底路径：东财 F10 收紧归因（宽泛黑名单 + 总成分 <= 250 + 单股主归因去重）。
- */
-export function aggregateTightenedEmThemes(input: {
-  ztPool: readonly ZtPoolStock[];
-  conceptsByCode: Readonly<Record<string, readonly string[]>>;
-  totalCountByBoard: Readonly<Record<string, number | null | undefined>>;
-  kplRankings?: readonly KaipanlaPlateRankItem[];
-  minZtExclusive?: number;
-  maxConstituents?: number;
-}): {
-  candidates: FermentedThemeCandidate[];
-  attributionSource: AttributionSource;
-  filteredBroadThemes: FilteredBroadTheme[];
-  coveredZt: number;
-} {
-  const minZtExclusive = input.minZtExclusive ?? REVIEW_THRESHOLDS.startZtExclusive;
-  const maxConstituents = input.maxConstituents ?? REVIEW_THRESHOLDS.maxEmConstituents;
-  const kplRankings = input.kplRankings ?? [];
-  const rankLookup = buildKplStrengthLookup(kplRankings);
-  const cleaned = cleanPool(input.ztPool);
-
-  const rawBoardStocks = new Map<string, Set<string>>();
-  let coveredZt = 0;
-  for (const stock of cleaned) {
-    const c6 = code6Of(stock.code);
-    const rawList = input.conceptsByCode[c6] ?? [];
-    if (rawList.length > 0) coveredZt++;
-    for (const raw of rawList) {
-      const name = raw.trim();
-      if (!name) continue;
-      let set = rawBoardStocks.get(name);
-      if (!set) {
-        set = new Set<string>();
-        rawBoardStocks.set(name, set);
-      }
-      set.add(stock.code);
-    }
-  }
-
-  const eligibleRawCount = new Map<string, number>();
-  const filteredBroadThemes: FilteredBroadTheme[] = [];
-
-  for (const [board, stocks] of rawBoardStocks.entries()) {
-    const rawZtCount = stocks.size;
-    const totalCount = input.totalCountByBoard[board] ?? null;
-    if (isBroadOrNoiseBoard(board)) {
-      if (rawZtCount >= REVIEW_THRESHOLDS.minEmRawZtForSizeCheck) {
-        filteredBroadThemes.push({
-          themeName: board,
-          rawZtCount,
-          memberTotalCount: totalCount,
-          reason: '宽泛/噪声标签',
-        });
-      }
-      continue;
-    }
-    if (totalCount === null || totalCount <= 0) continue;
-    if (totalCount > maxConstituents) {
-      if (rawZtCount >= REVIEW_THRESHOLDS.minEmRawZtForSizeCheck) {
-        filteredBroadThemes.push({
-          themeName: board,
-          rawZtCount,
-          memberTotalCount: totalCount,
-          reason: `成分超过 ${maxConstituents} 只`,
-        });
-      }
-      continue;
-    }
-    eligibleRawCount.set(board, rawZtCount);
-  }
-
-  filteredBroadThemes.sort(
-    (a, b) =>
-      b.rawZtCount - a.rawZtCount ||
-      (b.memberTotalCount ?? -1) - (a.memberTotalCount ?? -1) ||
-      (a.themeName < b.themeName ? -1 : 1),
-  );
-
-  const strengthOf = (board: string): number => {
-    const hit = rankLookup.get(board) ?? rankLookup.get(normalizeThemeKey(board));
-    return hit?.strength ?? 0;
-  };
-
-  const attributionSource: AttributionSource = kplRankings.length > 0 ? 'em_f10_kpl_rank' : 'em_f10_tight';
-  const primaryBuckets = new Map<string, Map<string, ZtPoolStock>>();
-
-  // 单股主归因：每只涨停股仅计入 1 个最聚焦候选板块
-  for (const stock of cleaned) {
-    const c6 = code6Of(stock.code);
-    const candidatesForStock = [...new Set((input.conceptsByCode[c6] ?? []).map((x) => x.trim()))].filter((b) =>
-      eligibleRawCount.has(b),
-    );
-    if (candidatesForStock.length === 0) continue;
-    candidatesForStock.sort((a, b) => {
-      const sa = strengthOf(a);
-      const sb = strengthOf(b);
-      if ((sa > 0) !== (sb > 0)) return sb > 0 ? 1 : -1;
-      if (sa !== sb) return sb - sa;
-      const ta = input.totalCountByBoard[a] as number;
-      const tb = input.totalCountByBoard[b] as number;
-      const da = (eligibleRawCount.get(a) ?? 0) / ta;
-      const db = (eligibleRawCount.get(b) ?? 0) / tb;
-      if (Math.abs(db - da) > 1e-6) return db - da;
-      if (ta !== tb) return ta - tb;
-      const ra = eligibleRawCount.get(a) ?? 0;
-      const rb = eligibleRawCount.get(b) ?? 0;
-      if (rb !== ra) return rb - ra;
-      return a < b ? -1 : 1;
-    });
-    const winner = candidatesForStock[0]!;
-    let bucket = primaryBuckets.get(winner);
-    if (!bucket) {
-      bucket = new Map<string, ZtPoolStock>();
-      primaryBuckets.set(winner, bucket);
-    }
-    bucket.set(stock.code, stock);
-  }
-
-  const candidates: FermentedThemeCandidate[] = [...primaryBuckets.entries()]
-    .filter(([, bucket]) => bucket.size > minZtExclusive)
-    .map(([themeName, bucket]) => {
-      const totalCount = input.totalCountByBoard[themeName] ?? null;
-      const rankHit = rankLookup.get(themeName) ?? rankLookup.get(normalizeThemeKey(themeName)) ?? null;
-      return {
-        themeName,
-        ztCount: bucket.size,
-        ztStocks: [...bucket.values()],
-        plateId: rankHit?.plateId ?? null,
-        kplStrength: rankHit?.strength ?? null,
-        memberTotalCount: totalCount,
-        rawZtCount: eligibleRawCount.get(themeName) ?? bucket.size,
-        attributionSource,
-      };
-    })
-    .sort((a, b) => {
-      if (b.ztCount !== a.ztCount) return b.ztCount - a.ztCount;
-      const sa = a.kplStrength ?? -1;
-      const sb = b.kplStrength ?? -1;
-      if (sb !== sa) return sb - sa;
-      const da = a.memberTotalCount ? (a.rawZtCount ?? a.ztCount) / a.memberTotalCount : 0;
-      const db = b.memberTotalCount ? (b.rawZtCount ?? b.ztCount) / b.memberTotalCount : 0;
-      if (Math.abs(db - da) > 1e-6) return db - da;
-      return a.themeName < b.themeName ? -1 : 1;
-    });
-
-  return { candidates, attributionSource, filteredBroadThemes, coveredZt };
-}
-
-/** 先计算交集，只为达到重合门槛的概念查询总成分数。缺少映射的股票仍计入分母。 */
-export function collectEmOverlaps(
-  ztCodes: readonly string[],
-  conceptsByCode: Readonly<Record<string, readonly string[]>>,
-): Map<string, number> {
-  const codes = new Set(ztCodes.map(code6Of).filter(Boolean));
-  const counts = new Map<string, number>();
-  for (const code of codes) {
-    const names = new Set((conceptsByCode[code] ?? []).map((name) => name.trim()));
-    for (const name of names) {
-      if (!isBroadOrNoiseBoard(name)) counts.set(name, (counts.get(name) ?? 0) + 1);
-    }
-  }
-  for (const [name, hits] of counts) {
-    if (hits < REVIEW_THRESHOLDS.minOverlapStocks || hits * 100 < codes.size * REVIEW_THRESHOLDS.minOverlapPct) {
-      counts.delete(name);
-    }
-  }
-  return counts;
-}
-
-/** 同名也必须通过交集和成分上限校验。优先命中多、成分少的概念，同分按名称稳定排序。 */
-export function pickBestEmOverlapBoard(
-  ztCodes: readonly string[],
-  conceptsByCode: Readonly<Record<string, readonly string[]>>,
-  totalCountByBoard: Readonly<Record<string, number | null | undefined>>,
-): { boardName: string; overlap: number; totalCount: number } | null {
-  const eligible = [];
-  for (const [boardName, overlap] of collectEmOverlaps(ztCodes, conceptsByCode)) {
-    const totalCount = totalCountByBoard[boardName];
-    if (totalCount == null || !Number.isInteger(totalCount) || totalCount < overlap || totalCount > REVIEW_THRESHOLDS.maxEmConstituents) continue;
-    eligible.push({ boardName, overlap, totalCount });
-  }
-  return eligible.sort((a, b) => b.overlap - a.overlap || a.totalCount - b.totalCount ||
-    (a.boardName < b.boardName ? -1 : 1))[0] ?? null;
 }
 
 /**
@@ -1219,10 +1030,10 @@ export function renderDailyReviewMarkdown(input: {
     `- **全市场涨跌停（非ST去重）**：涨停 ${input.summary.marketZtCount ?? '—'} 家 / 炸板 ${input.summary.marketZbCount ?? '—'} 家 / 跌停 ${input.summary.marketDtCount ?? '—'} 家`,
   );
   lines.push(
-    `- **板块统计**：今日发酵（涨停 > ${REVIEW_THRESHOLDS.startZtExclusive} 家）**${input.summary.fermentedCount}** 个；新启动 **${input.summary.newStartedCount}** 个；跟踪中 **${input.summary.activeTrackedCount}** 个；今日确认退潮 **${input.summary.fadedTodayCount}** 个`,
+    `- **板块统计**：今日发酵（涨停 > ${REVIEW_THRESHOLDS.startZtExclusive} 家）**${input.summary.fermentedCount}** 个；新启动 **${input.summary.newStartedCount}** 个；跟踪中 **${input.summary.activeTrackedCount}** 个；今日退潮或数量归档 **${input.summary.fadedTodayCount}** 个`,
   );
   lines.push(
-    `- **新启动**：每只股票只归属一个最相关概念，优先使用开盘啦单股主板块，概念内唯一归属涨停股 > ${REVIEW_THRESHOLDS.startZtExclusive} 家才启动。开盘啦无有效归属时，以东财 F10 兜底，优先匹配开盘啦概念强度，再比较涨停股重合密度与成分规模，概念成分 ≤ ${REVIEW_THRESHOLDS.maxEmConstituents} 只。启动后只跟踪锁定的归属启动股，单日最多新增 ${REVIEW_THRESHOLDS.maxNewStartThemesPerDay} 个。`,
+    `- **新启动**：只按开盘啦涨停明细的单股主板块归属分组，宽泛标签过滤后唯一归属涨停股 > ${REVIEW_THRESHOLDS.startZtExclusive} 家才启动。开盘啦归属不可用时不使用其他平台概念快照兜底。活跃跟踪最多 5 个，按当日归属涨停数、启动涨停数优先保留；单日最多新增 ${REVIEW_THRESHOLDS.maxNewStartThemesPerDay} 个。`,
     `- **规则口径**：涨幅 = 首板/普通股自启动日前收起算，身位板自其连板首板日前收起算；一字板 = 09:25 首封且全天未开板；退潮 = 龙头大跌或板块批量地板（跌停 ≥ ${REVIEW_THRESHOLDS.fadeBatchDtMin} 家）`,
   );
   if (input.summary.attributionLabel) {

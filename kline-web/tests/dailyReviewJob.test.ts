@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { runDailyReviewJob } from '../src/worker/daily-review.ts';
+import { loadCurrentDailyReview, runDailyReviewJob } from '../src/worker/daily-review.ts';
 import * as market from '../src/worker/market.ts';
 
 // 使用真实复盘表结构和内存 SQLite，验证周期锁定、重算与归档回读。行情仅用测试输入。
@@ -95,7 +95,8 @@ it('旧周期按启动日主归属收紧，保留原基准及历史统计并跨�
   const first = await run();
   const id = first.trackedThemes[0].cycleId;
   const summary = JSON.parse(String(db.prepare('SELECT summary_json FROM daily_review_runs').get()!.summary_json));
-  summary.themeMetaByCycle[id].memberSource = 'em_exact';
+  delete summary.themeMetaByCycle[id].lockedCodes;
+  delete summary.themeMetaByCycle[id].membersCount;
   db.prepare('UPDATE daily_review_runs SET summary_json = ?').run(JSON.stringify(summary));
   db.prepare(`INSERT INTO theme_cycle_members (cycle_id,code,name,base_kind,base_price)
     VALUES (?, '000099.SZ', '其他概念股', 'start_day', 8)`).run(id);
@@ -117,6 +118,7 @@ it('旧周期启动日归属缺失时显式告警并保留原成员', async () =
   const first = await run();
   const summary = JSON.parse(String(db.prepare('SELECT summary_json FROM daily_review_runs').get()!.summary_json));
   summary.themeMetaByCycle[first.trackedThemes[0].cycleId].memberSource = 'em_exact';
+  delete summary.themeMetaByCycle[first.trackedThemes[0].cycleId].lockedCodes;
   db.prepare('UPDATE daily_review_runs SET summary_json = ?').run(JSON.stringify(summary));
   vi.mocked(market.fetchKaipanlaHisDaBanList).mockResolvedValue({ ok: false, items: [] });
   vi.mocked(market.fetchCoreThemeSnapshot).mockResolvedValue({ map: {}, coveredStocks: 0, truncated: true, pagesFetched: 1 });
@@ -126,30 +128,30 @@ it('旧周期启动日归属缺失时显式告警并保留原成员', async () =
   expect(next.runStatus).toBe('partial');
 });
 
-it('开盘啦单股归属不可用时按东财 F10 每股择一概念兜底', async () => {
+it('开盘啦主归属不可用时完全停用，不调用东财 F10 或其他当前概念快照', async () => {
   vi.mocked(market.fetchKaipanlaHisDaBanList).mockResolvedValue({ ok: false, items: [] });
   const allFine = Object.fromEntries(stocks.map((stock) => [stock.code.slice(0, 6), ['减速器']]));
   vi.mocked(market.fetchCoreThemeSnapshot).mockResolvedValue({ map: allFine, coveredStocks: 10, truncated: false, pagesFetched: 1 });
   vi.mocked(market.fetchThemeMemberCounts).mockResolvedValue({ 减速器: 10 });
   const report = await run();
-  expect(report.summary.conceptCoveredZt).toBe(10);
-  expect(report.summary.attributionSource).toBe('em_f10_tight');
-  expect(report.trackedThemes).toMatchObject([{ themeName: '减速器', attributionSource: 'em_f10_tight', memberSource: 'zt_only', membersCount: 10, ztCount: 10 }]);
+  expect(report.trackedThemes).toHaveLength(0);
+  expect(report.errors.join('')).toContain('未使用其他概念快照替代');
+  expect(market.fetchCoreThemeSnapshot).not.toHaveBeenCalled();
+  expect(market.fetchThemeMemberCounts).not.toHaveBeenCalled();
   expect(market.fetchThemeMembers).not.toHaveBeenCalled();
 });
 
-it('F10 概念分页截断时暂停新增，数据恢复后可建立窄名单周期', async () => {
+it('开盘啦恢复之前不把上一轮东财 F10 数据当作概念归属', async () => {
   vi.mocked(market.fetchKaipanlaHisDaBanList).mockResolvedValue({ ok: false, items: [] });
-  vi.mocked(market.fetchCoreThemeSnapshot).mockResolvedValueOnce({ map: {}, coveredStocks: 0, truncated: true, pagesFetched: 6 });
+  vi.mocked(market.fetchCoreThemeSnapshot).mockResolvedValue({ map: {}, coveredStocks: 0, truncated: true, pagesFetched: 6 });
   const missing = await run();
-  expect(missing.runStatus).toBe('partial');
   expect(missing.trackedThemes).toHaveLength(0);
-  vi.mocked(market.fetchCoreThemeSnapshot).mockResolvedValueOnce({
+  vi.mocked(market.fetchCoreThemeSnapshot).mockResolvedValue({
     map: Object.fromEntries(stocks.map((stock) => [stock.code.slice(0, 6), ['减速器']])),
     coveredStocks: 10, truncated: false, pagesFetched: 1,
   });
-  vi.mocked(market.fetchThemeMemberCounts).mockResolvedValue({ 减速器: 10 });
-  expect((await run()).trackedThemes).toHaveLength(1);
+  expect((await run()).trackedThemes).toHaveLength(0);
+  expect(market.fetchCoreThemeSnapshot).not.toHaveBeenCalled();
 });
 
 it('KPL 单股主归属分别建周期，股票不会被另一主板块概念重新分组', async () => {
@@ -179,6 +181,25 @@ it('同日重跑已满五个旧周期时保留原有跟踪，不能额外增开�
   expect(report.markdown).toContain('原有跟踪');
 });
 
+it('旧数据库有十八个活跃周期时归档到五个并显式记录数量收紧', async () => {
+  await run('2026-12-21');
+  const saved = JSON.parse(String(db.prepare('SELECT summary_json FROM daily_review_runs WHERE trade_date = ?').get('2026-12-21')!.summary_json));
+  delete saved.rulesVersion;
+  db.prepare('UPDATE daily_review_runs SET summary_json = ? WHERE trade_date = ?').run(JSON.stringify(saved), '2026-12-21');
+  for (let n = 1; n <= 18; n++) {
+    db.prepare(`INSERT INTO theme_cycles (id,theme_name,start_date,start_zt_count,day_index,status,last_trade_date,created_at,updated_at)
+      VALUES (?,?,'2026-12-18',9,2,'active','2026-12-18',?,?)`).run(String(n), `旧板块${n}`, n, n);
+  }
+  const report = (await loadCurrentDailyReview(env))!;
+  expect(report.tradeDate).toBe('2026-12-22');
+  expect(report.activeCycles.length).toBeLessThanOrEqual(5);
+  expect(report.fadedCycles.filter((cycle) => cycle.fadeReason?.includes('跟踪数量收紧')).length).toBeGreaterThanOrEqual(14);
+  expect(report.errors.join('')).toContain('活跃跟踪超过 5 个上限');
+  const rerun = (await loadCurrentDailyReview(env))!;
+  expect(rerun.activeCycles.length).toBeLessThanOrEqual(5);
+  expect(rerun.fadedCycles.filter((cycle) => cycle.fadeReason?.includes('跟踪数量收紧')).length).toBeGreaterThanOrEqual(14);
+});
+
 it('同日重跑时已锁定的启动股不能因归属变化进入第二个周期', async () => {
   await run();
   vi.mocked(market.fetchKaipanlaHisDaBanList).mockResolvedValue({
@@ -187,36 +208,6 @@ it('同日重跑时已锁定的启动股不能因归属变化进入第二个周�
   const report = await run();
   expect(report.trackedThemes.map((item) => [item.themeName, item.membersCount])).toEqual([['机械', 10]]);
   expect(report.errors.join('')).toContain('唯一归属的启动涨停股不足');
-});
-
-it('F10 兜底按唯一获选概念锁定启动涨停股，不扩成完整概念成分池', async () => {
-  vi.mocked(market.fetchKaipanlaHisDaBanList).mockResolvedValue({ ok: false, items: [] });
-  const concepts = Object.fromEntries(stocks.map((stock, i) => [stock.code.slice(0, 6), i < 9 ? ['减速器', '网络安全'] : ['网络安全']]));
-  vi.mocked(market.fetchCoreThemeSnapshot).mockResolvedValue({ map: concepts, coveredStocks: 10, truncated: false, pagesFetched: 1 });
-  vi.mocked(market.fetchThemeMemberCounts).mockResolvedValue({ 减速器: 10, 网络安全: 100 });
-  const report = await run();
-  expect(report.trackedThemes).toMatchObject([{ themeName: '减速器', membersCount: 9, ztCount: 9, memberSource: 'zt_only' }]);
-  expect(market.fetchThemeMembers).not.toHaveBeenCalled();
-});
-
-it('F10 兜底允许多条独立概念各自达到启动门槛', async () => {
-  const extra = stocks.map((stock, index) => ({ ...stock, code: `0001${String(index).padStart(2, '0')}.SZ` }));
-  const all = [...stocks, ...extra];
-  vi.mocked(market.fetchKaipanlaHisDaBanList).mockResolvedValue({ ok: false, items: [] });
-  vi.mocked(market.fetchPoolsViaStore).mockResolvedValue(new Map([
-    ['zt:20261221', { key: 'zt:20261221', ok: true, items: all }],
-    ['dt:20261221', { key: 'dt:20261221', ok: true, items: [] }],
-    ['zb:20261221', { key: 'zb:20261221', ok: true, items: [] }],
-  ]));
-  vi.mocked(market.fetchCoreThemeSnapshot).mockResolvedValue({
-    map: Object.fromEntries(all.map((stock, index) => [stock.code.slice(0, 6), [index < 10 ? '减速器' : '网络安全']])),
-    coveredStocks: 20, truncated: false, pagesFetched: 1,
-  });
-  vi.mocked(market.fetchThemeMemberCounts).mockResolvedValue({ 减速器: 100, 网络安全: 100 });
-  expect((await run()).trackedThemes.map((item) => item.membersCount)).toEqual([10, 10]);
-  const members = db.prepare('SELECT code, COUNT(*) AS occurrences FROM theme_cycle_members GROUP BY code').all();
-  expect(members).toHaveLength(20);
-  expect(members.every((row) => row.occurrences === 1)).toBe(true);
 });
 
 it('补跑早期交易日新增的细分概念，后续交易日仍能读取启动证据', async () => {

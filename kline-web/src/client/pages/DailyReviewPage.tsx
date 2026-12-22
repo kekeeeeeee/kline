@@ -445,7 +445,6 @@ export function DailyReviewPage() {
   };
 
   const sortedSummaryRows = useMemo(() => report?.fermentedToday ?? [], [report]);
-  const f10Fallback = report?.summary.attributionSource?.startsWith('em_f10_') ?? false;
 
   return (
     <div className="p-4 space-y-3 max-w-[1600px] mx-auto">
@@ -454,11 +453,11 @@ export function DailyReviewPage() {
         <div className="flex flex-wrap items-center gap-2">
           <Flame size={15} className="text-up" />
           <h2 className="text-[14px] font-semibold text-terminal-text">盘后板块复盘与周期跟踪</h2>
-          <Badge tone="up">唯一归属涨停 &gt; 8 家 · Top {report?.summary.maxNewThemesPerDay ?? 5}</Badge>
+          <Badge tone="up">唯一归属涨停 &gt; 8 家 · 每日新增最多 {report?.summary.maxNewThemesPerDay ?? 3} 个</Badge>
+          <Badge tone="neutral">活跃跟踪上限 5 个</Badge>
           {report?.summary.attributionSource ? (
             <>
               <Badge tone="accent">{report.summary.attributionLabel ?? '单股唯一概念归属'}</Badge>
-              {f10Fallback && report.summary.minOverlapPct != null && <Badge tone="neutral">F10 重合 ≥ {report.summary.minOverlapPct}% · 成分 ≤ {report.summary.maxConstituents} 只</Badge>}
             </>
           ) : null}
           <Badge tone="gold">每个交易日 15:15 自动生成</Badge>
@@ -587,16 +586,16 @@ export function DailyReviewPage() {
               <div className="num text-[18px] font-bold text-[#7ea4ff] mt-0.5">{report.summary.activeTrackedCount}</div>
             </div>
             <div className="rounded border border-terminal-border bg-terminal-panel p-2.5">
-              <div className="text-[11px] text-terminal-muted">今日确认退潮</div>
+              <div className="text-[11px] text-terminal-muted">今日退潮或数量归档</div>
               <div className="num text-[18px] font-bold tone-down mt-0.5">{report.summary.fadedTodayCount}</div>
             </div>
             <div className="rounded border border-terminal-border bg-terminal-panel p-2.5">
               <div className="text-[11px] text-terminal-muted">
-                {report.summary.attributionSource === 'kpl_his' ? '开盘啦归因覆盖' : 'F10 概念覆盖'}
+                {report.summary.attributionSource === 'kpl_his' ? '开盘啦归因覆盖' : '主板块归属状态'}
               </div>
               <div className="num text-[14px] font-semibold text-terminal-text mt-0.5">
                 {report.summary.conceptCoveredZt ?? '—'}/{report.summary.conceptTotalZt}
-                {f10Fallback && report.summary.conceptTruncated ? ' (截断)' : ''}
+                {report.summary.conceptTruncated ? ' (截断)' : ''}
               </div>
             </div>
           </div>
@@ -802,7 +801,7 @@ export function DailyReviewPage() {
               <div className="flex items-center gap-2">
                 <AlertTriangle size={14} className="text-down" />
                 <span className="text-[13px] font-semibold text-terminal-text">近期已确认退潮归档台账</span>
-                <span className="text-[11px] text-terminal-muted">（触发龙头大跌或板块批量地板）</span>
+                <span className="text-[11px] text-terminal-muted">（自然退潮或数量收紧归档）</span>
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-[12px]">

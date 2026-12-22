@@ -2,13 +2,11 @@ import { describe, expect, it } from 'vitest';
 import {
   aggregateFermentedThemes,
   aggregateKplPrimaryThemes,
-  aggregateTightenedEmThemes,
   buildThemeDailyReview,
   computeCycleDayIndex,
   dailyReviewToCsv,
   evaluateThemeFade,
   isStrictUnopenedYizi,
-  pickBestEmOverlapBoard,
   pickThemeHeightLeader,
   renderDailyReviewMarkdown,
   resolveMemberBaseline,
@@ -297,7 +295,7 @@ describe('启动日专项、周期跟踪与退潮判定', () => {
   });
 });
 
-describe('方案 C：开盘啦主板块归因与收紧东财 F10 兜底', () => {
+describe('开盘啦主板块归因与跟踪数量收紧', () => {
   it('开盘啦主板块归因按单股唯一归属、过滤宽泛/ST标签并结合强度排序', () => {
     const ztPool = Array.from({ length: 10 }, (_, i) =>
       makeZt({ code: `0000${String(i + 1).padStart(2, '0')}.SZ`, name: `股票${i + 1}` }),
@@ -318,76 +316,4 @@ describe('方案 C：开盘啦主板块归因与收紧东财 F10 兜底', () => 
     expect(res.coveredZt).toBe(10);
   });
 
-  it('东财兜底执行黑名单、成分<=250上限与单股主归因去重', () => {
-    const ztPool = Array.from({ length: 10 }, (_, i) =>
-      makeZt({ code: `0001${String(i + 1).padStart(2, '0')}.SZ`, name: `票${i + 1}` }),
-    );
-    const conceptsByCode: Record<string, string[]> = {};
-    for (const s of ztPool) {
-      // 每只股票同时挂：宽泛黑名单“央国企改革”、超250只“AI应用”、窄概念“量子科技”(91)和“网络安全”(127)
-      conceptsByCode[s.code.slice(0, 6)] = ['央国企改革', 'AI应用', '量子科技', '网络安全'];
-    }
-    const totalCountByBoard = {
-      央国企改革: 1449,
-      AI应用: 312,
-      量子科技: 91,
-      网络安全: 127,
-    };
-    const res = aggregateTightenedEmThemes({
-      ztPool,
-      conceptsByCode,
-      totalCountByBoard,
-      kplRankings: [{ plateId: '801848', name: '财税数字化', strength: 2060, pct: 6.2 }],
-    });
-    // 单股主归因：全部 10 只只计入密度更高/成分更小的「量子科技」，不会同时刷出「网络安全」
-    expect(res.candidates.map((c) => [c.themeName, c.ztCount])).toEqual([['量子科技', 10]]);
-    expect(res.attributionSource).toBe('em_f10_kpl_rank');
-    expect(res.filteredBroadThemes.map((f) => f.themeName)).toEqual(['央国企改革', 'AI应用']);
-  });
-
-  it('F10 兜底先按开盘啦强度为每只股票选一个概念，再锁定唯一归属组', () => {
-    const ztPool = Array.from({ length: 10 }, (_, i) =>
-      makeZt({ code: `${String(i + 1001).padStart(6, '0')}.SZ`, name: `票${i + 1}` }),
-    );
-    const conceptsByCode = Object.fromEntries(ztPool.map((stock) => [stock.code.slice(0, 6), ['量子科技', '网络安全']]));
-    const result = aggregateTightenedEmThemes({
-      ztPool, conceptsByCode, totalCountByBoard: { '量子科技': 100, '网络安全': 100 },
-      kplRankings: [
-        { plateId: '1', name: '网络安全', strength: 5000, pct: 2 },
-        { plateId: '2', name: '量子科技', strength: 1000, pct: 2 },
-      ],
-    });
-    expect(result.candidates.map((candidate) => [candidate.themeName, candidate.ztCount])).toEqual([['网络安全', 10]]);
-  });
-
-  it('开盘啦主板块按涨停股重合度映射东财 F10 细分成分名', () => {
-    const ztCodes = ['000503', '000572', '000735', '000793'];
-    const conceptsByCode = {
-      '000503': ['海南自贸', '免税概念'],
-      '000572': ['海南自贸'],
-      '000735': ['海南自贸'],
-      '000793': ['免税概念'],
-    };
-    const best = pickBestEmOverlapBoard(ztCodes, conceptsByCode, { 海南自贸: 56, 免税概念: 40 });
-    expect(best).toEqual({ boardName: '海南自贸', overlap: 3, totalCount: 56 });
-  });
-
-  it('用全部去重涨停股作分母，半数命中才准入，跳过宽泛、超限及未知成分数', () => {
-    const codes = Array.from({ length: 10 }, (_, i) => String(i + 1).padStart(6, '0'));
-    const counts = { 央国企改革: 30, 宽基: 251, 缺失: null, 乙: 250, 甲: 250, 丙: 249 };
-    const pick = (size: number, hits: number, smaller = false) => pickBestEmOverlapBoard(
-      [...codes.slice(0, size), codes[0]],
-      Object.fromEntries(codes.map((c, i) => {
-        const names = ['央国企改革', '宽基', '缺失'];
-        if (i < hits) names.push('乙', '甲', '甲');
-        if (i < hits && smaller) names.push('丙');
-        return [c, names];
-      })),
-      counts,
-    );
-    expect(pick(10, 4)).toBeNull();
-    expect(pick(9, 4)).toBeNull();
-    expect(pick(9, 5)).toEqual({ boardName: '乙', overlap: 5, totalCount: 250 });
-    expect(pick(10, 5, true)?.boardName).toBe('丙');
-  });
 });
