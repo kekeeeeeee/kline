@@ -493,7 +493,7 @@ export async function runDailyReviewJob(
     ? rankedActiveRows.slice(MAX_ACTIVE_THEMES_PER_RUN).filter((row) => row.status === 'starting' || row.status === 'active')
     : [];
   const activeCyclesRows = { results: [
-    ...(canApplyCycleCap ? rankedActiveRows.slice(0, MAX_ACTIVE_THEMES_PER_RUN) : rankedActiveRows),
+    ...rankedActiveRows.slice(0, MAX_ACTIVE_THEMES_PER_RUN),
     ...cycleRows.results.filter((row) => row.status === 'faded' && row.end_date === tradeDate &&
       row.fade_reason !== TRACKING_LIMIT_ARCHIVE_REASON),
   ] };
