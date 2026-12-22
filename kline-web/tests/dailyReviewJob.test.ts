@@ -43,7 +43,6 @@ const stocks = Array.from({ length: 10 }, (_, i) => ({
 }));
 const primary = stocks.map((s) => ({ code6: s.code.slice(0, 6), name: s.name, plateName: '机械', plateId: '1',
   reasonTags: [], boardsText: '首板', boards: s.boards }));
-const members = primary.slice(0, 6);
 const mapping = Object.fromEntries(primary.map((s, i) => [s.code6, i < 6 ? ['减速器'] : ['机械']]));
 
 async function run(date = '2026-12-21') {
@@ -69,65 +68,104 @@ beforeEach(() => {
   vi.mocked(market.fetchKaipanlaZhiShuRanking).mockResolvedValue([]);
   vi.mocked(market.fetchCoreThemeSnapshot).mockResolvedValue({ map: mapping, coveredStocks: 10, truncated: false, pagesFetched: 1 });
   vi.mocked(market.fetchThemeMemberCounts).mockResolvedValue({ 减速器: 6 });
-  vi.mocked(market.fetchThemeMembers).mockResolvedValue({ items: members, complete: true });
 });
 afterEach(() => { db.close(); vi.clearAllMocks(); });
 
-it('只锁定细分成分，重跑保留归因，主板块缺失时延续且不被外围股票跌停误判退潮', async () => {
+it('开盘啦单股主归属直接锁定启动涨停股，重跑保留归因且旧周期不受缺源影响', async () => {
   const first = await run();
-  const association = { primaryName: '机械', primaryZtCount: 10, matchedZtCount: 6, overlapPct: 60 };
-  expect(first.trackedThemes).toMatchObject([{ themeName: '减速器', association, membersCount: 6, ztCount: 6, heightLeader: { maxBoards: 1 } }]);
-  expect(first.activeCycles[0].startZtCount).toBe(6);
-  expect(first.fermentedToday).toHaveLength(0);
-  expect(first.markdown).toContain('6/10');
+  expect(first.trackedThemes).toMatchObject([{ themeName: '机械', attributionSource: 'kpl_his', memberSource: 'zt_only', membersCount: 10, ztCount: 10, heightLeader: { maxBoards: 5 } }]);
+  expect(first.activeCycles[0].startZtCount).toBe(10);
+  expect(first.fermentedToday).toHaveLength(1);
+  expect(first.markdown).toContain('开盘啦单股主归属');
   const id = first.trackedThemes[0].cycleId;
   const rerun = await run();
-  expect(rerun.trackedThemes).toMatchObject([{ cycleId: id, association }]);
+  expect(rerun.trackedThemes).toMatchObject([{ cycleId: id, attributionSource: 'kpl_his', membersCount: 10 }]);
   vi.mocked(market.fetchKaipanlaHisDaBanList).mockResolvedValue({ ok: false, items: [] });
+  vi.mocked(market.fetchPoolsViaStore).mockResolvedValueOnce(new Map([
+    ['zt:20261222', { key: 'zt:20261222', ok: true, items: [] }],
+    ['dt:20261222', { key: 'dt:20261222', ok: true, items: [] }],
+    ['zb:20261222', { key: 'zb:20261222', ok: true, items: [] }],
+  ]));
   const next = await run('2026-12-22');
-  expect(next.trackedThemes).toMatchObject([{ cycleId: id, dayIndex: 2, status: 'active', dtCount: 0, association }]);
-  expect(next.errors.join('')).toContain('暂停新增');
+  expect(next.trackedThemes).toMatchObject([{ cycleId: id, dayIndex: 2, status: 'active', dtCount: 0, membersCount: 10 }]);
+  expect(next.trackedThemes[0].attributionSource).toBe('kpl_his');
 });
 
-it('开盘啦未归档时暂停新增，不用 F10 自行归因', async () => {
+it('旧周期按启动日主归属收紧，保留原基准及历史统计并跨日锁定', async () => {
+  const first = await run();
+  const id = first.trackedThemes[0].cycleId;
+  const summary = JSON.parse(String(db.prepare('SELECT summary_json FROM daily_review_runs').get()!.summary_json));
+  summary.themeMetaByCycle[id].memberSource = 'em_exact';
+  db.prepare('UPDATE daily_review_runs SET summary_json = ?').run(JSON.stringify(summary));
+  db.prepare(`INSERT INTO theme_cycle_members (cycle_id,code,name,base_kind,base_price)
+    VALUES (?, '000099.SZ', '其他概念股', 'start_day', 8)`).run(id);
+  db.prepare('UPDATE theme_cycles SET members_count = 11').run();
+  const next = await run('2026-12-22');
+  expect(next.trackedThemes[0].membersCount).toBe(10);
+  expect(next.markdown).toContain('旧周期已按启动日单股归属收紧');
+  expect(next.activeCycles.concat(next.fadedCycles)[0].membersCount).toBe(10);
+  expect(next.summary.themeMetaByCycle![id].lockedCodes).toEqual(stocks.map((stock) => stock.code));
+  // 原成员基准与旧日报保留，收紧名单随每日摘要原子保存。
+  expect(db.prepare('SELECT COUNT(*) AS count FROM theme_cycle_members').get()!.count).toBe(11);
+  const { loadSavedDailyReview } = await import('../src/worker/daily-review.ts');
+  expect((await loadSavedDailyReview(env, '2026-12-21'))!.trackedThemes[0].membersCount).toBe(11);
   vi.mocked(market.fetchKaipanlaHisDaBanList).mockResolvedValue({ ok: false, items: [] });
-  const report = await run();
-  expect(report.summary.conceptCoveredZt).toBeNull();
-  expect(report.trackedThemes).toHaveLength(0);
-  expect(market.fetchCoreThemeSnapshot).not.toHaveBeenCalled();
+  expect((await run('2026-12-22')).trackedThemes[0].membersCount).toBe(10);
 });
 
-it('成分列表缺行时跳过概念，允许数据恢复后重跑补建', async () => {
-  vi.mocked(market.fetchThemeMembers).mockResolvedValueOnce({ items: members.slice(1), complete: true });
+it('旧周期启动日归属缺失时显式告警并保留原成员', async () => {
+  const first = await run();
+  const summary = JSON.parse(String(db.prepare('SELECT summary_json FROM daily_review_runs').get()!.summary_json));
+  summary.themeMetaByCycle[first.trackedThemes[0].cycleId].memberSource = 'em_exact';
+  db.prepare('UPDATE daily_review_runs SET summary_json = ?').run(JSON.stringify(summary));
+  vi.mocked(market.fetchKaipanlaHisDaBanList).mockResolvedValue({ ok: false, items: [] });
+  vi.mocked(market.fetchCoreThemeSnapshot).mockResolvedValue({ map: {}, coveredStocks: 0, truncated: true, pagesFetched: 1 });
+  const next = await run('2026-12-22');
+  expect(next.trackedThemes[0].membersCount).toBe(10);
+  expect(next.errors.join('')).toContain('启动日细分归属无法核实');
+  expect(next.runStatus).toBe('partial');
+});
+
+it('开盘啦单股归属不可用时按东财 F10 每股择一概念兜底', async () => {
+  vi.mocked(market.fetchKaipanlaHisDaBanList).mockResolvedValue({ ok: false, items: [] });
+  const allFine = Object.fromEntries(stocks.map((stock) => [stock.code.slice(0, 6), ['减速器']]));
+  vi.mocked(market.fetchCoreThemeSnapshot).mockResolvedValue({ map: allFine, coveredStocks: 10, truncated: false, pagesFetched: 1 });
+  vi.mocked(market.fetchThemeMemberCounts).mockResolvedValue({ 减速器: 10 });
+  const report = await run();
+  expect(report.summary.conceptCoveredZt).toBe(10);
+  expect(report.summary.attributionSource).toBe('em_f10_tight');
+  expect(report.trackedThemes).toMatchObject([{ themeName: '减速器', attributionSource: 'em_f10_tight', memberSource: 'zt_only', membersCount: 10, ztCount: 10 }]);
+  expect(market.fetchThemeMembers).not.toHaveBeenCalled();
+});
+
+it('F10 概念分页截断时暂停新增，数据恢复后可建立窄名单周期', async () => {
+  vi.mocked(market.fetchKaipanlaHisDaBanList).mockResolvedValue({ ok: false, items: [] });
+  vi.mocked(market.fetchCoreThemeSnapshot).mockResolvedValueOnce({ map: {}, coveredStocks: 0, truncated: true, pagesFetched: 6 });
   const missing = await run();
   expect(missing.runStatus).toBe('partial');
   expect(missing.trackedThemes).toHaveLength(0);
+  vi.mocked(market.fetchCoreThemeSnapshot).mockResolvedValueOnce({
+    map: Object.fromEntries(stocks.map((stock) => [stock.code.slice(0, 6), ['减速器']])),
+    coveredStocks: 10, truncated: false, pagesFetched: 1,
+  });
+  vi.mocked(market.fetchThemeMemberCounts).mockResolvedValue({ 减速器: 10 });
   expect((await run()).trackedThemes).toHaveLength(1);
 });
 
-it('跨主板块去重优先重合度，涨停数、身位板和发酵榜统计整个细分概念', async () => {
+it('KPL 单股主归属分别建周期，股票不会被另一主板块概念重新分组', async () => {
   const extra = stocks.slice(0, 9).map((s, i) => ({ ...s, code: '00002' + i + '.SZ', boards: 2 }));
   const other = extra.map((s) => ({ ...primary[0], code6: s.code.slice(0, 6), plateName: '自动化' }));
   const all = [...primary, ...other];
-  const fine = [...members, ...other.slice(0, 6)];
   vi.mocked(market.fetchPoolsViaStore).mockResolvedValueOnce(new Map([
     ['zt:20261221', { key: 'zt:20261221', ok: true, items: [...stocks, ...extra] }],
     ['dt:20261221', { key: 'dt:20261221', ok: true, items: [] }],
     ['zb:20261221', { key: 'zb:20261221', ok: true, items: [] }],
   ]));
   vi.mocked(market.fetchKaipanlaHisDaBanList).mockResolvedValueOnce({ ok: true, items: all });
-  vi.mocked(market.fetchCoreThemeSnapshot).mockResolvedValueOnce({
-    map: Object.fromEntries(all.map((s) => [s.code6, fine.includes(s) ? ['减速器'] : [s.plateName]])),
-    coveredStocks: all.length, truncated: false, pagesFetched: 1,
-  });
-  vi.mocked(market.fetchThemeMemberCounts).mockResolvedValueOnce({ 减速器: fine.length });
-  vi.mocked(market.fetchThemeMembers).mockResolvedValueOnce({ items: fine, complete: true });
   const report = await run();
-  expect(report.trackedThemes).toMatchObject([{
-    themeName: '减速器', ztCount: 12, association: { primaryName: '自动化', matchedZtCount: 6, primaryZtCount: 9, overlapPct: 66.67 },
-  }]);
-  expect(report.activeCycles[0].startZtCount).toBe(12);
-  expect(report.fermentedToday[0].startMultiBoardStocks).toHaveLength(6);
+  expect(report.trackedThemes.map((item) => [item.themeName, item.ztCount, item.membersCount])).toEqual([['机械', 10, 10], ['自动化', 9, 9]]);
+  expect(report.activeCycles.map((item) => item.startZtCount)).toEqual([10, 9]);
+  expect(market.fetchCoreThemeSnapshot).not.toHaveBeenCalled();
 });
 
 it('同日重跑已满五个旧周期时保留原有跟踪，不能额外增开周期', async () => {
@@ -141,11 +179,44 @@ it('同日重跑已满五个旧周期时保留原有跟踪，不能额外增开�
   expect(report.markdown).toContain('原有跟踪');
 });
 
-it('交集数量相同但名单更换时不能锁定错误成分', async () => {
-  vi.mocked(market.fetchThemeMembers).mockResolvedValueOnce({ items: primary.slice(1, 7), complete: true });
+it('同日重跑时已锁定的启动股不能因归属变化进入第二个周期', async () => {
+  await run();
+  vi.mocked(market.fetchKaipanlaHisDaBanList).mockResolvedValue({
+    ok: true, items: primary.map((item) => ({ ...item, plateName: '自动化' })),
+  });
   const report = await run();
-  expect(report.trackedThemes).toHaveLength(0);
-  expect(report.runStatus).toBe('partial');
+  expect(report.trackedThemes.map((item) => [item.themeName, item.membersCount])).toEqual([['机械', 10]]);
+  expect(report.errors.join('')).toContain('唯一归属的启动涨停股不足');
+});
+
+it('F10 兜底按唯一获选概念锁定启动涨停股，不扩成完整概念成分池', async () => {
+  vi.mocked(market.fetchKaipanlaHisDaBanList).mockResolvedValue({ ok: false, items: [] });
+  const concepts = Object.fromEntries(stocks.map((stock, i) => [stock.code.slice(0, 6), i < 9 ? ['减速器', '网络安全'] : ['网络安全']]));
+  vi.mocked(market.fetchCoreThemeSnapshot).mockResolvedValue({ map: concepts, coveredStocks: 10, truncated: false, pagesFetched: 1 });
+  vi.mocked(market.fetchThemeMemberCounts).mockResolvedValue({ 减速器: 10, 网络安全: 100 });
+  const report = await run();
+  expect(report.trackedThemes).toMatchObject([{ themeName: '减速器', membersCount: 9, ztCount: 9, memberSource: 'zt_only' }]);
+  expect(market.fetchThemeMembers).not.toHaveBeenCalled();
+});
+
+it('F10 兜底允许多条独立概念各自达到启动门槛', async () => {
+  const extra = stocks.map((stock, index) => ({ ...stock, code: `0001${String(index).padStart(2, '0')}.SZ` }));
+  const all = [...stocks, ...extra];
+  vi.mocked(market.fetchKaipanlaHisDaBanList).mockResolvedValue({ ok: false, items: [] });
+  vi.mocked(market.fetchPoolsViaStore).mockResolvedValue(new Map([
+    ['zt:20261221', { key: 'zt:20261221', ok: true, items: all }],
+    ['dt:20261221', { key: 'dt:20261221', ok: true, items: [] }],
+    ['zb:20261221', { key: 'zb:20261221', ok: true, items: [] }],
+  ]));
+  vi.mocked(market.fetchCoreThemeSnapshot).mockResolvedValue({
+    map: Object.fromEntries(all.map((stock, index) => [stock.code.slice(0, 6), [index < 10 ? '减速器' : '网络安全']])),
+    coveredStocks: 20, truncated: false, pagesFetched: 1,
+  });
+  vi.mocked(market.fetchThemeMemberCounts).mockResolvedValue({ 减速器: 100, 网络安全: 100 });
+  expect((await run()).trackedThemes.map((item) => item.membersCount)).toEqual([10, 10]);
+  const members = db.prepare('SELECT code, COUNT(*) AS occurrences FROM theme_cycle_members GROUP BY code').all();
+  expect(members).toHaveLength(20);
+  expect(members.every((row) => row.occurrences === 1)).toBe(true);
 });
 
 it('补跑早期交易日新增的细分概念，后续交易日仍能读取启动证据', async () => {
@@ -162,12 +233,12 @@ it('补跑早期交易日新增的细分概念，后续交易日仍能读取启�
   await run('2026-12-21');
   vi.mocked(market.fetchPoolsViaStore).mockResolvedValueOnce(pools);
   const next = await run('2026-12-24');
-  expect(next.trackedThemes[0].association?.primaryName).toBe('机械');
+  expect(next.trackedThemes[0].attributionSource).toBe('kpl_his');
 });
 
 it('历史补跑避免和后来启动的同名周期重叠', async () => {
   db.exec(`INSERT INTO theme_cycles (id,theme_name,start_date,start_zt_count,day_index,status,last_trade_date,created_at,updated_at)
-    VALUES ('later','减速器','2026-12-22',9,1,'starting','2026-12-22',1,1)`);
+    VALUES ('later','机械','2026-12-22',9,1,'starting','2026-12-22',1,1)`);
   const report = await run();
   expect(report.trackedThemes).toHaveLength(0);
   expect(report.activeCycles).toHaveLength(1);
@@ -197,11 +268,26 @@ it('启动摘要写入失败时周期和成分一同回滚', async () => {
   expect(db.prepare('SELECT * FROM theme_cycle_members').all()).toHaveLength(0);
 });
 
-it('只有噪声标签的个股计入分母，真正缺失映射时跳过候选', async () => {
-  const map: Record<string, string[]> = { ...mapping, '000010': [] };
-  vi.mocked(market.fetchCoreThemeSnapshot).mockResolvedValue({ map, coveredStocks: 9, truncated: false, pagesFetched: 1 });
-  delete map['000009'];
+it('开盘啦宽泛主归属被过滤，部分覆盖时不混入东财概念重分组', async () => {
+  const broad = primary.map((item, index) => index === 9 ? { ...item, plateName: '人工智能' } : item);
+  vi.mocked(market.fetchKaipanlaHisDaBanList).mockResolvedValueOnce({ ok: true, items: broad });
+  const report = await run();
+  expect(report.trackedThemes).toMatchObject([{ themeName: '机械', ztCount: 9, membersCount: 9 }]);
+  expect(report.summary.filteredBroadThemes?.map((item) => item.themeName)).toContain('人工智能');
+  expect(market.fetchCoreThemeSnapshot).not.toHaveBeenCalled();
+});
+
+it('开盘啦部分覆盖时不把缺失个股改由东财 F10 归组', async () => {
+  vi.mocked(market.fetchPoolsViaStore).mockResolvedValue(new Map([
+    ['zt:20261221', { key: 'zt:20261221', ok: true, items: stocks }],
+    ['dt:20261221', { key: 'dt:20261221', ok: true, items: [] }],
+    ['zb:20261221', { key: 'zb:20261221', ok: true, items: [] }],
+  ]));
+  vi.mocked(market.fetchTencentKline).mockResolvedValue({
+    bars: ['2026-12-18', '2026-12-21'].map((date) => ({ date, close: 10 })), invalidRows: 0,
+  } as Awaited<ReturnType<typeof market.fetchTencentKline>>);
+  vi.mocked(market.fetchKaipanlaHisDaBanList).mockResolvedValue({ ok: true, items: primary.slice(0, 8) });
+  vi.mocked(market.fetchKaipanlaZhiShuRanking).mockResolvedValue([]);
   expect((await run()).trackedThemes).toHaveLength(0);
-  map['000009'] = ['机械'];
-  expect((await run()).trackedThemes[0]?.association?.overlapPct).toBe(60);
+  expect(market.fetchCoreThemeSnapshot).not.toHaveBeenCalled();
 });

@@ -50,6 +50,13 @@ function statusBadge(status: ThemeCycleStatus): { label: string; tone: 'up' | 'a
   return { label: '已退潮', tone: 'down' };
 }
 
+function attributionSourceLabel(source: ThemeDailyReviewItem['attributionSource']) {
+  if (source === 'kpl_his') return '开盘啦单股归属';
+  if (source === 'em_f10_kpl_rank') return '东财 F10 按开盘啦强度择优';
+  if (source === 'em_f10_tight') return '东财 F10 单股择优';
+  return null;
+}
+
 function jumpToTerminal(code: string, name?: string) {
   window.location.hash = `#/terminal?code=${encodeURIComponent(code)}${name ? `&name=${encodeURIComponent(name)}` : ''}`;
 }
@@ -96,7 +103,7 @@ function memberSourceLabel(source?: string | null): string | null {
   if (source === 'em_exact') return '东财精确成分';
   if (source === 'em_overlap') return '东财重合映射成分';
   if (source === 'kpl_core') return '开盘啦核心股池';
-  if (source === 'zt_only') return '仅当日涨停股';
+  if (source === 'zt_only') return '启动归属涨停股';
   return null;
 }
 
@@ -122,11 +129,13 @@ function ThemeDetailCard({
                 主板块 {item.association.primaryName} · 启动日命中 {item.association.matchedZtCount}/{item.association.primaryZtCount} 只
               </span>
             </>
+          ) : item.attributionSource ? (
+            <Badge tone="accent">{attributionSourceLabel(item.attributionSource)}</Badge>
           ) : <Badge tone="neutral">原有跟踪</Badge>}
           {item.kplStrength ? <Badge tone="gold">KPL强度 {item.kplStrength}</Badge> : null}
           <span className="num text-[11px] text-terminal-muted">
-            第 {item.cycleNo} 轮 · 启动日 {item.startDate} · {item.association ? '精准成分' : '成分'} {item.membersCount} 只
-            {!item.association && memberSourceLabel(item.memberSource) ? `（${memberSourceLabel(item.memberSource)}）` : ''}
+            第 {item.cycleNo} 轮 · 启动日 {item.startDate} · 锁定成分 {item.membersCount} 只
+            {item.memberSource && memberSourceLabel(item.memberSource) ? `（${memberSourceLabel(item.memberSource)}）` : ''}
             {!item.membersComplete ? '（分页截断）' : ''}
           </span>
         </div>
@@ -436,7 +445,7 @@ export function DailyReviewPage() {
   };
 
   const sortedSummaryRows = useMemo(() => report?.fermentedToday ?? [], [report]);
-  const strongRule = report?.summary.minOverlapPct != null;
+  const f10Fallback = report?.summary.attributionSource?.startsWith('em_f10_') ?? false;
 
   return (
     <div className="p-4 space-y-3 max-w-[1600px] mx-auto">
@@ -445,14 +454,12 @@ export function DailyReviewPage() {
         <div className="flex flex-wrap items-center gap-2">
           <Flame size={15} className="text-up" />
           <h2 className="text-[14px] font-semibold text-terminal-text">盘后板块复盘与周期跟踪</h2>
-          <Badge tone="up">{strongRule ? '主板块' : ''}涨停 &gt; 8 家 · Top {report?.summary.maxNewThemesPerDay ?? 5}</Badge>
-          {strongRule ? (
+          <Badge tone="up">唯一归属涨停 &gt; 8 家 · Top {report?.summary.maxNewThemesPerDay ?? 5}</Badge>
+          {report?.summary.attributionSource ? (
             <>
-              <Badge tone="accent">强关联 ≥ {report?.summary.minOverlapPct}%</Badge>
-              <Badge tone="neutral">成分 ≤ {report?.summary.maxConstituents} 只</Badge>
+              <Badge tone="accent">{report.summary.attributionLabel ?? '单股唯一概念归属'}</Badge>
+              {f10Fallback && report.summary.minOverlapPct != null && <Badge tone="neutral">F10 重合 ≥ {report.summary.minOverlapPct}% · 成分 ≤ {report.summary.maxConstituents} 只</Badge>}
             </>
-          ) : report?.summary.attributionSource ? (
-            <Badge tone="neutral">{report.summary.attributionLabel ?? '原有跟踪'}</Badge>
           ) : null}
           <Badge tone="gold">每个交易日 15:15 自动生成</Badge>
           {report?.fetchedAt ? (
@@ -589,7 +596,7 @@ export function DailyReviewPage() {
               </div>
               <div className="num text-[14px] font-semibold text-terminal-text mt-0.5">
                 {report.summary.conceptCoveredZt ?? '—'}/{report.summary.conceptTotalZt}
-                {!strongRule && report.summary.conceptTruncated ? ' (截断)' : ''}
+                {f10Fallback && report.summary.conceptTruncated ? ' (截断)' : ''}
               </div>
             </div>
           </div>

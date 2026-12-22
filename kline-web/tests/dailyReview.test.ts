@@ -290,7 +290,10 @@ describe('启动日专项、周期跟踪与退潮判定', () => {
     expect(csv.startsWith('\uFEFF')).toBe(true);
     expect(csv).toContain("'=恶意公式(2板)");
     expect(csv).toContain('精密机械,10,6,60');
-    expect(dailyReviewToCsv([{ ...review, association: undefined }])).toContain('原有跟踪,,,,');
+    expect(dailyReviewToCsv([{ ...review, association: undefined }])).toMatch(/原有跟踪,\d+,,,,/);
+    const currentSourceCsv = dailyReviewToCsv([{ ...review, association: undefined, attributionSource: 'kpl_his', memberSource: 'zt_only' }]);
+    expect(currentSourceCsv).toContain('开盘啦单股主归属');
+    expect(currentSourceCsv.split('\r\n')[0]).toContain('启动锁定成分数');
   });
 });
 
@@ -340,6 +343,21 @@ describe('方案 C：开盘啦主板块归因与收紧东财 F10 兜底', () => 
     expect(res.candidates.map((c) => [c.themeName, c.ztCount])).toEqual([['量子科技', 10]]);
     expect(res.attributionSource).toBe('em_f10_kpl_rank');
     expect(res.filteredBroadThemes.map((f) => f.themeName)).toEqual(['央国企改革', 'AI应用']);
+  });
+
+  it('F10 兜底先按开盘啦强度为每只股票选一个概念，再锁定唯一归属组', () => {
+    const ztPool = Array.from({ length: 10 }, (_, i) =>
+      makeZt({ code: `${String(i + 1001).padStart(6, '0')}.SZ`, name: `票${i + 1}` }),
+    );
+    const conceptsByCode = Object.fromEntries(ztPool.map((stock) => [stock.code.slice(0, 6), ['量子科技', '网络安全']]));
+    const result = aggregateTightenedEmThemes({
+      ztPool, conceptsByCode, totalCountByBoard: { '量子科技': 100, '网络安全': 100 },
+      kplRankings: [
+        { plateId: '1', name: '网络安全', strength: 5000, pct: 2 },
+        { plateId: '2', name: '量子科技', strength: 1000, pct: 2 },
+      ],
+    });
+    expect(result.candidates.map((candidate) => [candidate.themeName, candidate.ztCount])).toEqual([['网络安全', 10]]);
   });
 
   it('开盘啦主板块按涨停股重合度映射东财 F10 细分成分名', () => {

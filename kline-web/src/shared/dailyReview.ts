@@ -2,7 +2,7 @@
  * 盘后板块复盘与生命周期跟踪的共享类型与纯函数。
  *
  * 业务口径（按用户约定固化）：
- * 1. 新周期由开盘啦主板块涨停 > 8 家触发，东财精准概念命中至少一半才跟踪，发酵榜单独按实际成分统计。
+ * 1. 新周期按开盘啦单股主板块唯一归属分组；开盘啦无有效归因时，东财精准概念按单股择优兜底。
  * 2. 区间涨幅起点：
  *    - 启动日为首板（boards === 1）或启动日未涨停的成分股：从板块启动日算起（基准价为启动日前一交易日收盘价）。
  *    - 启动日为身位板（boards >= 2）：从该身位板自身连板的首板日算起（基准价为该首板日前一交易日收盘价）。
@@ -47,10 +47,10 @@ export const REVIEW_THRESHOLDS = {
   fadeLeaderDrop20cmPct: -10,
   /** 龙头大跌阈值：北交所 30cm（%）。 */
   fadeLeaderDrop30cmPct: -12,
-  /** 以主板块全部涨停股为分母，按未取整的比例判断。 */
+  /** 历史强关联映射采用未取整比例，保留原有纯函数的复算口径。 */
   minOverlapPct: 50,
   minOverlapStocks: 2,
-  /** 东财 F10 细分概念总成分上限（含边界）。 */
+  /** 东财 F10 兜底概念总成分上限（含边界）。 */
   maxEmConstituents: 250,
   /** 单日新启动板块上限（Top 5）。 */
   maxNewStartThemesPerDay: 5,
@@ -135,6 +135,10 @@ export type ThemeAssociation = {
 };
 
 export type ThemeAttributionMeta = {
+  /** 存量周期收紧后锁定的有效成员；原成员表保留基准价和历史报告口径。 */
+  lockedCodes?: string[];
+  /** 当日报告对应的成员数，避免历史统计混用收紧后的名单。 */
+  membersCount?: number;
   association?: ThemeAssociation;
   source: AttributionSource;
   plateId?: string | null;
@@ -1192,6 +1196,13 @@ function statusLabelCn(status: ThemeCycleStatus): string {
   return '确认退潮';
 }
 
+function attributionLabelCn(source: AttributionSource | undefined): string | null {
+  if (source === 'kpl_his') return '开盘啦单股主归属';
+  if (source === 'em_f10_kpl_rank') return '东财 F10 按开盘啦强度择优';
+  if (source === 'em_f10_tight') return '东财 F10 单股择优';
+  return null;
+}
+
 /** 生成结构化中文 Markdown 收盘复盘简报。 */
 export function renderDailyReviewMarkdown(input: {
   tradeDate: string;
@@ -1211,7 +1222,7 @@ export function renderDailyReviewMarkdown(input: {
     `- **板块统计**：今日发酵（涨停 > ${REVIEW_THRESHOLDS.startZtExclusive} 家）**${input.summary.fermentedCount}** 个；新启动 **${input.summary.newStartedCount}** 个；跟踪中 **${input.summary.activeTrackedCount}** 个；今日确认退潮 **${input.summary.fadedTodayCount}** 个`,
   );
   lines.push(
-    `- **新启动**：开盘啦主板块涨停 > ${REVIEW_THRESHOLDS.startZtExclusive} 家，精准概念重合度 ≥ ${REVIEW_THRESHOLDS.minOverlapPct}%，成分 ≤ ${REVIEW_THRESHOLDS.maxEmConstituents} 只，单日最多 ${REVIEW_THRESHOLDS.maxNewStartThemesPerDay} 个。发酵榜按锁定成分的实际涨停家数独立统计。`,
+    `- **新启动**：每只股票只归属一个最相关概念，优先使用开盘啦单股主板块，概念内唯一归属涨停股 > ${REVIEW_THRESHOLDS.startZtExclusive} 家才启动。开盘啦无有效归属时，以东财 F10 兜底，优先匹配开盘啦概念强度，再比较涨停股重合密度与成分规模，概念成分 ≤ ${REVIEW_THRESHOLDS.maxEmConstituents} 只。启动后只跟踪锁定的归属启动股，单日最多新增 ${REVIEW_THRESHOLDS.maxNewStartThemesPerDay} 个。`,
     `- **规则口径**：涨幅 = 首板/普通股自启动日前收起算，身位板自其连板首板日前收起算；一字板 = 09:25 首封且全天未开板；退潮 = 龙头大跌或板块批量地板（跌停 ≥ ${REVIEW_THRESHOLDS.fadeBatchDtMin} 家）`,
   );
   if (input.summary.attributionLabel) {
@@ -1269,7 +1280,9 @@ export function renderDailyReviewMarkdown(input: {
       const association = item.association;
       lines.push(association
         ? `- **强关联 ${association.overlapPct}%**：主板块 ${association.primaryName}，启动日命中 ${association.matchedZtCount}/${association.primaryZtCount} 只，精准成分 ${item.membersCount} 只`
-        : '- **原有跟踪**');
+        : attributionLabelCn(item.attributionSource)
+          ? `- **单股唯一归属**：${attributionLabelCn(item.attributionSource)}，启动日锁定 ${item.membersCount} 只涨停股`
+          : '- **原有跟踪**');
       if (item.fadeReason) {
         lines.push(`- **退潮触发**：${item.fadeReason}`);
       }
@@ -1354,10 +1367,12 @@ export const DAILY_REVIEW_CSV_HEADERS = [
   '启动日成交额>30亿涨停',
   '退潮原因',
   '跟踪口径',
+  '启动锁定成分数',
   '启动日主板块',
   '主板块涨停家数',
   '启动日命中家数',
   '启动日重合度(%)',
+  '口径说明',
 ] as const;
 
 function csvCell(value: string | number | null): string {
@@ -1402,11 +1417,13 @@ export function dailyReviewToCsv(items: readonly ThemeDailyReviewItem[]): string
       yiziText,
       bigText,
       item.fadeReason ?? '',
-      item.association ? '强关联' : '原有跟踪',
+      item.association ? '历史强关联' : attributionLabelCn(item.attributionSource) ?? '原有跟踪',
+      item.membersCount,
       item.association?.primaryName ?? null,
       item.association?.primaryZtCount ?? null,
       item.association?.matchedZtCount ?? null,
       item.association?.overlapPct ?? null,
+      item.notes.join('；'),
     ];
     lines.push(cells.map(csvCell).join(','));
   }
