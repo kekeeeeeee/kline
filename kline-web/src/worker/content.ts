@@ -2,6 +2,10 @@ import { Hono } from 'hono';
 import { randomUUID } from 'node:crypto';
 import { assertWriteOrigin, str, readJson, ApiError, type Env } from './validation.ts';
 import { requireSession, logAudit, rateAllowed } from './auth.ts';
+import { syncCollection } from './market.ts';
+import { scan } from './scan.ts';
+import { isRecord } from '../shared/market.ts';
+import type { StrategyParamValues } from '../shared/strategies/types.ts';
 
 type Vars = { Bindings: Env; Variables: { session: import('./auth.ts').Session } };
 type Row = Record<string, unknown>;
@@ -24,6 +28,17 @@ function jobDto(r: Row) { return { id: r.id, code: r.code, name: r.name, status:
 
 export const contentRoutes = new Hono<Vars>();
 
+contentRoutes.post('/strategies/scan', async context => {
+  const session = await requireSession(context, { csrf: true });
+  const { codes, id, params } = await readJson(context.req.raw);
+  if (!Array.isArray(codes) || !codes.every(code => typeof code === 'string' && CODE_RE.test(code)) || typeof id !== 'string' ||
+      !isRecord(params) || !Object.values(params).every(value => typeof value === 'boolean' || typeof value === 'number')) {
+    throw new ApiError(400, 'INVALID_INPUT', '策略参数或标的无效');
+  }
+  if (!await rateAllowed(context.env, 'strategy-scan', session.userId, 18, 60)) throw new ApiError(429, 'RATE_LIMITED', '扫描过于频繁');
+  return context.json(await scan(context.env, codes, id, params as StrategyParamValues));
+});
+
 contentRoutes.get('/watchlist', async (c) => {
   const s = await requireSession(c);
   const r = await c.env.DB.prepare('SELECT code,name,created_at FROM watchlist WHERE user_id=? ORDER BY created_at DESC LIMIT 50').bind(s.userId).all();
@@ -36,12 +51,15 @@ contentRoutes.post('/watchlist', async (c) => {
   const count = await c.env.DB.prepare('SELECT COUNT(*) n FROM watchlist WHERE user_id=?').bind(s.userId).first<{ n: number }>();
   if ((count?.n ?? 0) >= 50) throw new ApiError(409, 'WATCHLIST_LIMIT', '自选上限为 50 只');
   await c.env.DB.prepare('INSERT INTO watchlist (user_id,code,name,created_at) VALUES (?,?,?,?) ON CONFLICT(user_id,code) DO UPDATE SET name=excluded.name').bind(s.userId, code, name, now()).run();
+  await syncCollection(c.env);
   return c.json({ ok: true, code, name }, 201);
 });
 contentRoutes.delete('/watchlist/:code', async (c) => {
   const s = await requireSession(c, { csrf: true }); assertWriteOrigin(c.req.raw, c.env);
   const code = c.req.param('code').toUpperCase(); if (!CODE_RE.test(code)) throw new ApiError(400, 'INVALID_INPUT');
-  await c.env.DB.prepare('DELETE FROM watchlist WHERE user_id=? AND code=?').bind(s.userId, code).run(); return c.json({ ok: true });
+  await c.env.DB.prepare('DELETE FROM watchlist WHERE user_id=? AND code=?').bind(s.userId, code).run();
+  await syncCollection(c.env);
+  return c.json({ ok: true });
 });
 
 contentRoutes.get('/notes', async (c) => {

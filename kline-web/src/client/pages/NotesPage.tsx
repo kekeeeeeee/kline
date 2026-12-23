@@ -53,11 +53,12 @@ function toDraft(n: Note): Draft {
 }
 
 /** 复盘笔记工作台（#/notes）：双栏编辑 + 版本冲突防静默覆盖 + 回收站恢复 + 纯文本安全渲染。 */
-export function NotesPage() {
+export function NotesPage({ initialCode, initialDate }: { initialCode?: string; initialDate?: string }) {
   const toast = useToast();
   const [view, setView] = useState<'active' | 'trash'>('active');
   const [q, setQ] = useState('');
-  const [draft, setDraft] = useState<Draft | null>(null);
+  const [draft, setDraft] = useState<Draft | null>(() => initialCode && isValidCode(initialCode)
+    ? { ...emptyDraft(), code: initialCode, date: initialDate || chinaToday() } : null);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState('');
   const [conflictNote, setConflictNote] = useState<Note | null>(null);

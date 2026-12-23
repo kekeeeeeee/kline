@@ -1,12 +1,15 @@
 import { DurableObject } from 'cloudflare:workers';
 import type { Env } from './validation.ts';
+import * as M from '../shared/market.ts';
+import { fetchJson, fetchTencentKline, fetchTencentQuotes, loadLists, marketRoutes, safeErrorText, type MarketBindings } from './market.ts';
+import { loadBills, loadSeats, loadStockFlow } from './flows.ts';
 
 /**
  * Worker 内可恢复的四阶段研究流程，不是 Python CrewAI。
  * 每次模型调用前落阶段；调用后不自动重发，避免模型已接收时重复计费。
  */
 type Stage = { key: string; label: string; instruction: string; maxTokens: number };
-type Facts = { code: string; name: string; asOf: string; fetchedAt: string; provider: string; snapshot: Record<string, unknown>; gaps: string[] };
+type Facts = { code: string; name: string; asOf: string | null; fetchedAt: string; provider: string; snapshot: Record<string, unknown>; gaps: string[] };
 type JobRow = { id: string; user_id: string; code: string; name: string; status: string; model: string | null; cancel_requested: number; progress_json: string; payload_json: string; created_at: number };
 const STAGES: Stage[] = [
   { key: 'technical', label: '技术与行情', maxTokens: 900, instruction: '仅根据给定报价与K线快照分析价格趋势、区间位置、量价和可能的波动；计算已提供的指标，不要编造未提供的逐笔、资金或技术指标。具体说明数据时间与复权口径。缺少数据时直接指出。' },
@@ -14,59 +17,81 @@ const STAGES: Stage[] = [
   { key: 'sentiment', label: '情绪与消息', maxTokens: 800, instruction: '仅基于给定市场情绪、量价事实分析投机情绪。未提供新闻、龙虎榜、北向资金等数据时明确标为未知，禁止假装读过新闻或给出实时大单流向。' },
   { key: 'synthesis', label: '综合研判', maxTokens: 1300, instruction: '整合前三阶段，按核心事实、多空因素、主要风险、待验证事项和观察清单给出克制的研究摘要。区分事实与推断，列出信息缺口，并声明仅供学习研究、不构成投资建议。禁止承诺收益或编造目标价。' },
 ];
-function pickStr(v: unknown): string { return typeof v === 'string' ? v : v == null ? '' : String(v); }
-function num(v: unknown): number | null { const n = Number(String(v ?? '').replace(/,/g, '')); return Number.isFinite(n) ? n : null; }
-function nFixed(v: number | null, d = 2): number | null { return v == null ? null : Number(v.toFixed(d)); }
-function decodeGbk(buf: ArrayBuffer): string {
-  try { return new TextDecoder('gbk').decode(buf); } catch { return new TextDecoder('utf-8').decode(buf); }
-}
-function providerSymbol(code: string): { tx: string } {
-  const [digits, ex] = code.split('.'); return { tx: 'sh' === ex ? `sh${digits}` : 'sz' === ex ? `sz${digits}` : `bj${digits}` };
-}
-async function fetchJson(url: string): Promise<any> {
-  const res = await fetch(url, { headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0 (compatible; KlineResearch/1.0)' }, signal: AbortSignal.timeout(10_000) });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`); return res.json();
-}
-async function readQuote(code: string): Promise<{ quote: Record<string, unknown>; asOf: string; source: string }> {
-  const sym = providerSymbol(code).tx;
-  const res = await fetch(`https://qt.gtimg.cn/q=${sym}`, { headers: { Accept: 'text/plain', 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(10_000) });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const text = decodeGbk(await res.arrayBuffer()); const m = text.match(/="([^"]+)"/); if (!m) throw new Error('报价字段缺失');
-  const a = m[1].split('~'); if (a.length < 40 || !a[3]) throw new Error('报价字段不全');
-  const stamp = pickStr(a[30]); const asOf = /^\d{14}$/.test(stamp) ? `${stamp.slice(0, 4)}-${stamp.slice(4, 6)}-${stamp.slice(6, 8)}T${stamp.slice(8, 10)}:${stamp.slice(10, 12)}:${stamp.slice(12, 14)}+08:00` : new Date().toISOString();
-  return { asOf, source: '腾讯公开行情（best-effort）', quote: { name: a[1], code, last: num(a[3]), prevClose: num(a[4]), open: num(a[5]), volumeLots: num(a[6]), amountWanCny: num(a[37]), high: num(a[33]), low: num(a[34]), changePct: num(a[32]), turnoverPct: num(a[38]), peDynamic: num(a[39]), pb: num(a[46]), totalMarketCapYi: num(a[45]), circulatingMarketCapYi: num(a[44]) } };
-}
-async function readBars(code: string): Promise<unknown[]> {
-  const sym = providerSymbol(code).tx; const url = `https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?param=${sym},day,,,120,qfq`;
-  const j = await fetchJson(url); const d = j?.data?.[sym]; const rows = d?.qfqday || d?.day;
-  if (!Array.isArray(rows)) throw new Error('无K线数组');
-  return rows.filter((r: unknown) => Array.isArray(r) && r.length >= 6).slice(-120).map((r: unknown[]) => ({ date: pickStr(r[0]), open: num(r[1]), close: num(r[2]), high: num(r[3]), low: num(r[4]), volumeLots: num(r[5]) })).map((b: any) => ({ ...b, date: b.date.replace(/-/g, '') }));
-}
+function nFixed(value: number, digits = 2) { return Number(value.toFixed(digits)); }
 async function readFundamentals(code: string): Promise<{ rows: Record<string, unknown>[]; source: string; error?: string }> {
   const [digits, ex] = code.split('.');
   const params = new URLSearchParams({ reportName: 'RPT_F10_FINANCE_MAINFINADATA', columns: 'ALL', filter: `(SECUCODE="${digits}.${ex}")`, pageNumber: '1', pageSize: '3', sortTypes: '-1', sortColumns: 'REPORT_DATE', source: 'HSF10', client: 'PC' });
   try {
-    const j = await fetchJson(`https://datacenter.eastmoney.com/securities/api/data/v1/get?${params}`);
-    const data = Array.isArray(j?.result?.data) ? j.result.data : [];
+    const response = await fetchJson(new URL('https://datacenter.eastmoney.com/securities/api/data/v1/get?' + params));
+    const data = M.isRecord(response) && response.success === true && M.isRecord(response.result) && Array.isArray(response.result.data)
+      ? response.result.data.filter(M.isRecord).filter(row => row.REPORT_DATE && (!row.SECUCODE || row.SECUCODE === code)) : [];
     // 仅传回有限、可核验的财务字段；报告期不是公告日。
     const fields = ['REPORT_DATE', 'NOTICE_DATE', 'BASIC_EPS', 'TOTALOPERATEREVE', 'PARENTNETPROFIT', 'WEIGHTAVGROE', 'GROSSPROFIT_MARGIN', 'NETPROFIT_MARGIN', 'DEBTASSETRATIO', 'TOTALOPERATEREVETZ', 'PARENTNETPROFITTZ', 'KCFJCXSYJLR', 'ROEJQ'];
     return { source: '东方财富公开 F10（best-effort）', rows: data.slice(0, 3).map((row: Record<string, unknown>) => Object.fromEntries(fields.filter((k) => row[k] !== undefined).map((k) => [k, row[k]]))) };
   } catch (e) { return { source: '东方财富公开 F10', rows: [], error: `未取得：${String((e as Error).message).replace(/https?:\/\/\S+/g, 'provider')}` }; }
 }
-export async function fetchResearchFacts(code: string, name: string): Promise<Facts> {
-  const gaps: string[] = []; const snapshot: Record<string, unknown> = {}; let asOf = new Date().toISOString();
-  let quoteData: Awaited<ReturnType<typeof readQuote>> | null = null; let bars: any[] = [];
-  try { quoteData = await readQuote(code); asOf = quoteData.asOf; snapshot.quote = quoteData.quote; } catch (e) { gaps.push(`实时报价不可用（${String((e as Error).message).slice(0, 70)}）`); }
-  try { bars = await readBars(code); snapshot.dailyQfqBars = bars; } catch (e) { gaps.push('日K前复权序列不可用'); }
-  const closeVals = bars.map((b) => b.close).filter((v): v is number => typeof v === 'number');
-  if (closeVals.length >= 20) {
-    const avg = (n: number) => nFixed(closeVals.slice(-n).reduce((a, b) => a + b, 0) / n);
-    const last = closeVals[closeVals.length - 1], before5 = closeVals[closeVals.length - 6], before20 = closeVals[closeVals.length - 21];
-    snapshot.computed = { ma5: avg(5), ma10: avg(10), ma20: avg(20), return5dPct: before5 ? nFixed((last / before5 - 1) * 100) : null, return20dPct: before20 ? nFixed((last / before20 - 1) * 100) : null, high20: nFixed(Math.max(...closeVals.slice(-20))), low20: nFixed(Math.min(...closeVals.slice(-20))), computedFrom: 'by Kline Worker from supplied qfq close series', sampleBars: closeVals.length };
-  } else if (!bars.length) gaps.push('无法计算均线及区间收益：K线缺失'); else gaps.push('K线少于20日，长周期指标不计算');
-  const fundamental = await readFundamentals(code); snapshot.fundamental = fundamental.rows; if (!fundamental.rows.length) gaps.push(`财务字段不可用${fundamental.error ? '：' + fundamental.error : ''}`);
-  snapshot.missingDimensions = ['逐笔成交', '五档盘口历史', '龙虎榜明细', '个股新闻全文（本工作流未接入新闻源）'];
-  return { code, name: quoteData?.quote.name ? String(quoteData.quote.name) : name, asOf, fetchedAt: new Date().toISOString(), provider: quoteData?.source || '公开免费数据', snapshot, gaps };
+/** 事实按来源单独留档，缺失维度不参与计算。行情时点只取报价原文。 */
+export async function fetchResearchFacts(code: string, name: string, env: MarketBindings): Promise<Facts> {
+  const parsed = M.parseSecurityCode(code);
+  if (!parsed.ok) throw new Error('研究标的无效');
+  const ref = parsed.value;
+  const gaps: string[] = [];
+  const evidence: Record<string, M.MarketMeta> = {};
+  const snapshot: Record<string, unknown> = { evidence };
+  const add = (label: string, source: string, asOf: string | null, available: boolean, errors: string[] = [], fetchedAt = M.nowIso()) => {
+    evidence[label] = { source, asOf, fetchedAt, status: !available ? 'unavailable' : errors.length ? 'partial' : 'ok', errors };
+    if (!available || errors.length) gaps.push(label + '：' + (errors.join('；') || '未取得可核验数据'));
+  };
+  const [quotes, series, financial, overview, rankings, funds] = await Promise.all([
+    fetchTencentQuotes([ref]).catch(error => ({ quotes: [], errors: [safeErrorText(error, '腾讯报价请求失败')] })),
+    fetchTencentKline(ref, 120, 'qfq').catch(() => null),
+    readFundamentals(code).catch(error => ({ source: '东方财富公开 F10', rows: [], error: safeErrorText(error, '财务数据暂不可用') })),
+    Promise.resolve(marketRoutes.request('/overview', {}, env)).then(response => response.json() as Promise<M.MarketEnvelope<M.OverviewData>>).catch(() => null),
+    loadLists(env).catch(() => null), loadStockFlow(env, ref, 'day').catch(() => null),
+  ]);
+  const quote = quotes.quotes[0];
+  const asOf = quote?.time ?? null;
+  const date = overview?.data?.tradeDate ?? (asOf ? M.chinaDateOfIso(asOf) : null);
+  const currentQuote = !!quote && quote.price !== null && !!asOf && (!date || M.chinaDateOfIso(asOf) === date);
+  if (currentQuote) snapshot.quote = quote;
+  add('实时报价', 'qt.gtimg.cn', asOf, currentQuote, !asOf ? ['行情时间缺失'] : currentQuote ? [] : ['报价日期错位']);
+  const bars = series?.bars ?? [];
+  const lastDate = bars.at(-1)?.date ?? null;
+  const usable = !!bars.length && !series?.invalidRows;
+  add('前复权日线', 'proxy.finance.qq.com', lastDate, usable, lastDate && lastDate !== date ? ['非最近核验交易日'] : []);
+  if (usable) snapshot.dailyQfqBars = bars.map(({ date, open, close, high, low, volume }) => ({ date, open, close, high, low, volumeLots: volume }));
+  if (usable && bars.length >= 20) {
+    const closes = bars.map(bar => bar.close);
+    const avg = (days: number) => nFixed(closes.slice(-days).reduce((sum, value) => sum + value, 0) / days);
+    const change = (days: number) => closes.length > days ? nFixed((closes.at(-1)! / closes.at(-days - 1)! - 1) * 100) : null;
+    snapshot.computed = { ma5: avg(5), ma10: avg(10), ma20: avg(20), return5dPct: change(5), return20dPct: change(20), sampleBars: bars.length,
+      high20: nFixed(Math.max(...closes.slice(-20))), low20: nFixed(Math.min(...closes.slice(-20))) };
+  } else gaps.push('均线与区间收益：有效日线不足');
+  snapshot.fundamental = financial.rows;
+  add('财务', financial.source, String(financial.rows[0]?.REPORT_DATE ?? '').slice(0, 10) || null, !!financial.rows.length,
+    financial.error ? [financial.error] : []);
+  const current = overview?.data && !overview.meta.cacheStatus ? overview.data : null;
+  if (current) snapshot.market = { date, metrics: current.metrics, cycle: current.analytics?.cycle, profit: current.analytics?.profit, loss: current.analytics?.loss };
+  add('市场情绪', overview?.meta.source ?? '市场概览', date, !!current?.analytics, overview?.meta.errors, overview?.meta.fetchedAt);
+  const ranks = (rankings ? Object.entries(rankings) : []).flatMap(([source, list]) => {
+    const entry = !list.error && list.items?.find(item => item.code === code);
+    return entry ? [{ source, rank: entry.rank, fetchedAt: list.fetchedAt, concepts: entry.concepts }] : [];
+  });
+  if (ranks.length) snapshot.ranks = ranks;
+  add('人气', '多平台当前榜单', null, !!ranks.length);
+  add('板块题材', '当前人气榜概念标签', null, ranks.some(item => item.concepts.length > 0), ['未核验历史成分、周期与地位']);
+  const fundDate = funds?.data?.at(-1)?.time ?? null;
+  if (funds?.data) snapshot.fundFlowDailyYuan = funds.data;
+  add('资金流', '东财日级净额（元）', fundDate, !!funds?.data, fundDate !== date ? ['非最近核验交易日'] : funds?.meta.errors, funds?.meta.fetchedAt);
+  const daily = date ? await loadBills(env, date) : null;
+  const records = daily?.data?.filter(item => item.code === code) ?? [];
+  if (records.length) snapshot.lhb = records;
+  add('龙虎榜', '东财披露', date, !!records.length, records.length ? daily?.meta.errors : ['尚无对应披露，不能认定未上榜'], daily?.meta.fetchedAt);
+  const detail = records.length && date ? await loadSeats(env, date, ref) : null;
+  if (detail?.data) snapshot.seats = detail.data;
+  add('席位', '东财买卖席位', date, !!detail?.data?.items.length, detail?.meta.errors, detail?.meta.fetchedAt);
+  snapshot.missingDimensions = [...Object.keys(evidence).filter(label => evidence[label].status !== 'ok'), '逐笔成交', '五档盘口历史', '个股新闻全文'];
+  return { code, name: quote?.name || name, asOf, fetchedAt: M.nowIso(), provider: '腾讯行情、东方财富及当前人气榜，详见数据依据', snapshot, gaps };
 }
 
 function safeModelText(text: unknown): string | null {
@@ -114,7 +139,7 @@ export class ResearchRunner extends DurableObject<Env> {
     const record = async (saved: string) => { await this.env.DB.prepare('UPDATE jobs SET progress_json=?,stage=?,updated_at=? WHERE id=?').bind(JSON.stringify(saved), saved, Date.now(), id).run(); };
     try {
       let facts: Facts;
-      try { facts = await fetchResearchFacts(row.code, row.name); } catch { throw new Error('无法取得研究事实快照，任务未调用模型'); }
+      try { facts = await fetchResearchFacts(row.code, row.name, this.env); } catch { throw new Error('无法取得研究事实快照，任务未调用模型'); }
       const gaps = facts.gaps.length ? `\n\n### 数据边界\n${facts.gaps.map((g) => `- ${g}`).join('\n')}` : '';
       if (!facts.snapshot.quote && !Array.isArray(facts.snapshot.dailyQfqBars)) throw new Error('可用事实不足，任务未调用模型');
       progress.push({ stage: 'facts', label: '事实快照', status: 'done', asOf: facts.asOf, gaps: facts.gaps }); await record('检查事实快照');
@@ -130,7 +155,7 @@ export class ResearchRunner extends DurableObject<Env> {
         bodies[stage.key] = text; prior += `\n\n## ${stage.label}\n${text}`;
         progress[progress.length - 1] = { ...progress[progress.length - 1], status: 'done', finishedAt: Date.now() }; await record(stage.label);
       }
-      const now = new Date(); const title = `${facts.name}（${row.code}）研究摘要 · ${facts.asOf.slice(0, 10)}`;
+      const now = new Date(); const title = `${facts.name}（${row.code}）研究摘要 · ${facts.asOf ? M.chinaDateOfIso(facts.asOf) : '行情时点缺失'}`;
       const disclaim = '\n\n---\n> 本报告由 Worker 内的轻量四阶段 AI 流程基于所列事实生成，不是 Python CrewAI，也不构成投资建议。数据源是免费公开接口，不保证实时或无误；请核对原始证据和投资风险。';
       const meta = `# ${title}\n\n- 代码：${row.code}\n- 行情时点：${facts.asOf}（原始来源时间）\n- 取得时间：${facts.fetchedAt}\n- 模型：${row.model || this.env.MODEL_NAME}\n- 来源：免费公开行情 / 财务 F10（见各表），本报告由 Worker AI 流程生成\n- 生成时间：${now.toISOString()}\n\n> 事实快照与模型推断分开阅读。缺失维度不因报告生成而获得数据。`;
       const body = `${meta}${gaps}\n\n${STAGES.map((s) => `## ${s.label}\n\n${bodies[s.key]}`).join('\n\n')}${disclaim}`;

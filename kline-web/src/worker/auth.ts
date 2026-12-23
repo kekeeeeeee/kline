@@ -323,6 +323,12 @@ authRoutes.post('/reset', async (c) => {
 });
 
 export const adminRoutes = new Hono<{ Bindings: Env; Variables: { session: Session } }>();
+
+adminRoutes.get('/data-sources', async context => {
+  await requireAdmin(context);
+  const { sourceHealth } = await import('./market.ts');
+  return context.json({ items: await sourceHealth(context.env) });
+});
 function inviteDto(r: Record<string, unknown>, t = now()) { const status = r.status === 'active' && Number(r.expires_at) <= t ? 'expired' : r.status; return { id: r.id, status, createdAt: r.created_at, expiresAt: r.expires_at, usedAt: r.used_at ?? null, revokedAt: r.revoked_at ?? null, usedBy: r.used_by ?? null, note: r.note ?? null }; }
 adminRoutes.get('/invites', async (c) => { await requireAdmin(c); const rows = await c.env.DB.prepare('SELECT id,status,created_at,expires_at,used_by,used_at,revoked_at,note FROM invites ORDER BY created_at DESC LIMIT 200').all(); return c.json({ items: rows.results.map((r) => inviteDto(r)) }); });
 adminRoutes.post('/invites', async (c) => {

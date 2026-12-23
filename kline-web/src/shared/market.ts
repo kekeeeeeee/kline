@@ -20,10 +20,25 @@ export type MarketMeta = {
   /** 本次从上游抓取（或读取已采集快照）的时间（ISO 8601）。 */
   fetchedAt: string;
   status: MarketStatus;
+  cacheStatus?: 'stale';
+  fallback?: boolean;
   errors: string[];
 };
 
 export type MarketEnvelope<T> = { data: T | null; meta: MarketMeta };
+
+/** 只降级整次失败；历史统计允许跨日，实时报价还要校验业务时间。 */
+export function staleEnvelope<T>(stored: MarketEnvelope<T> | null, failed: MarketMeta, maxSeconds = 60,
+  mode: 'quote' | 'today' | 'history' = 'quote', now = Date.parse(failed.fetchedAt)): MarketEnvelope<T> {
+  const unavailable = { data: null, meta: failed };
+  if (!stored || stored.data == null || stored.meta.status !== 'ok' || failed.status !== 'unavailable' || !Number.isFinite(now)) return unavailable;
+  const { asOf, fetchedAt } = stored.meta;
+  const recent = (stamp: string) => now >= Date.parse(stamp) && now - Date.parse(stamp) <= maxSeconds * 1000;
+  if (!recent(fetchedAt) || (mode !== 'history' && (chinaDateOfIso(fetchedAt) !== chinaToday(now) || (asOf && chinaDateOfIso(asOf) !== chinaToday(now)))) ||
+      (mode === 'quote' && (!asOf || !recent(asOf)))) return unavailable;
+  return { data: stored.data, meta: { ...stored.meta, status: 'partial', cacheStatus: 'stale',
+    errors: ['数据延迟，正在展示最近一次有效缓存', ...failed.errors] } };
+}
 
 export const SHANGHAI_OFFSET_MS = 8 * 3600 * 1000;
 
@@ -621,6 +636,7 @@ export type PoolBaseStock = {
 };
 
 export type ZtPoolStock = PoolBaseStock & {
+  clsReason?: string | null;
   /** 连板数。 */
   boards: number | null;
   firstSealTime: string | null;
@@ -814,6 +830,7 @@ export function parseEastmoneyPool<K extends PoolKind>(payload: unknown, kind: K
   if (rawPool.length === 0 && declared !== null && declared > 0) {
     return fail(`东财${label}声明 ${declared} 条但未返回明细（上游响应不完整）`);
   }
+  if (declared !== null && declared !== rawPool.length) return { items: [], rawCount: rawPool.length, error: '东财池明细与声明总数不一致' };
   const items: PoolItemMap[K][] = [];
   let invalid = 0;
   for (const raw of rawPool) {

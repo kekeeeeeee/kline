@@ -3,10 +3,12 @@ import { authRoutes, adminRoutes, getSession, publicUser, SESSION_COOKIE, type S
 import { mac, requireSecret } from './crypto.ts';
 import { cookieValue } from './validation.ts';
 import { contentRoutes } from './content.ts';
-import { marketRoutes, type MarketBindings } from './market.ts';
+import { flowRoutes } from './flows.ts';
+import { marketRoutes, syncCollection, type MarketBindings } from './market.ts';
 import { reviewRoutes, runDailyReviewJob } from './daily-review.ts';
 import { stripAliasPrefix } from './market-alias.ts';
 import { ApiError, str, type Env } from './validation.ts';
+import { archiveTemperature, handleMcp, v2Routes } from './v2.ts';
 export { MarketFeed } from './market.ts';
 export { ResearchRunner } from './research-runner.ts';
 
@@ -32,6 +34,7 @@ app.use('/api/*', async (c, next) => {
 });
 
 app.get('/api/health', (c) => c.json({ ok: true, service: 'kline-web', time: new Date().toISOString() }));
+app.post('/api/mcp', async (c) => handleMcp(c.req.raw, c.env));
 // 与前端契约一致的会话入口；/api/auth/me 保留为同一响应的别名。
 app.get('/api/me', async (c) => {
   const s = await getSession(c.req.raw, c.env);
@@ -52,7 +55,10 @@ app.route('/api/auth', authRoutes);
 app.route('/api/admin', adminRoutes);
 app.route('/api', contentRoutes);
 app.route('/api/market', marketRoutes);
+app.route('/api/market', flowRoutes);
 app.route('/api/market', reviewRoutes);
+app.route('/api', v2Routes);
+app.route('/api/market', v2Routes);
 // 统计、竞价与盘后复盘是行情接口的子路径。保留旧页面的 /api 路径作为有登录保护的兼容别名。
 for (const name of ['stats', 'stats.csv', 'auction', 'review', 'review.csv']) {
   app.on(['GET', 'POST'], `/api/${name}`, async (c) => {
@@ -76,6 +82,8 @@ app.onError((err, c) => {
 export default {
   fetch: app.fetch,
   async scheduled(event: ScheduledEvent, env: Env & MarketBindings, ctx: ExecutionContext): Promise<void> {
+    ctx.waitUntil(syncCollection(env));
+    ctx.waitUntil(archiveTemperature(env).catch(() => undefined));
     ctx.waitUntil(
       runDailyReviewJob(env, {
         triggerSource: 'cron',

@@ -17,7 +17,9 @@ import {
   useToast,
 } from '../components/TerminalPrimitives';
 
-type Tab = 'invites' | 'users' | 'audit';
+import type { Health } from '../../shared/health';
+type Tab = 'invites' | 'users' | 'audit' | 'sources';
+type Sources = { items: { id: string; health: Health | null }[] };
 
 const AUDIT_LABELS: Record<string, string> = {
   'auth.login': '登录',
@@ -52,6 +54,8 @@ function inviteBadge(status: string): { label: string; tone: 'up' | 'gold' | 'ne
 export function AdminPage({ user }: { user: User }) {
   const toast = useToast();
   const [tab, setTab] = useState<Tab>('invites');
+  const sources = useLive<Sources>(signal => api<Sources>('/api/admin/data-sources', { signal }), [tab],
+    { enabled: tab === 'sources' && user.role === 'admin' && user.mfaEnabled });
 
   // 邀请码状态
   const [days, setDays] = useState('7');
@@ -186,6 +190,7 @@ export function AdminPage({ user }: { user: User }) {
                 { id: 'invites', label: '邀请码发放' },
                 { id: 'users', label: '成员管理' },
                 { id: 'audit', label: '安全审计日志' },
+                { id: 'sources', label: '数据源健康' },
               ] as Array<{ id: Tab; label: string }>
             ).map((item) => (
               <button
@@ -209,12 +214,29 @@ export function AdminPage({ user }: { user: User }) {
             if (tab === 'invites') invitesLive.refresh();
             if (tab === 'users') usersLive.refresh();
             if (tab === 'audit') auditLive.refresh();
+            if (tab === 'sources') sources.refresh();
           }}
         >
           <RefreshCw size={12} />刷新
         </Btn>
       </div>
 
+      {tab === 'sources' && <section className="space-y-2 text-xs">
+        <p>最近 24 个小时桶 · 仅统计实际回源，不计缓存命中。zt 涨停 / zb 炸板 / dt 跌停 / prevZt 昨日涨停。</p>
+        {!!sources.error && <InlineAlert tone="error">无法读取来源监控</InlineAlert>}
+        {sources.loading && <span>正在读取…</span>}
+        {sources.data?.items.map(({ id, health }) => {
+          const requests = health?.hours.reduce((sum, item) => sum + item.requests, 0) ?? 0;
+          return <details className="rounded border border-terminal-border bg-terminal-panel p-3" key={id}>
+            <summary className="cursor-pointer">{id} · {health && requests ?
+              '成功率 ' + (100 * health.hours.reduce((sum, item) => sum + item.success, 0) / requests).toFixed(1) + '% · 平均 ' +
+              Math.round(health.hours.reduce((sum, item) => sum + item.ms, 0) / requests) + ' ms · ' + requests + ' 次' : '暂无样本'}
+              <span className="text-gold"> {health?.reason}</span></summary>
+            {health && <div className="mt-2 break-words">最近成功：{health.lastOk ? new Date(health.lastOk).toLocaleString() : '—'} · 最近失败：{health.lastError ? new Date(health.lastError).toLocaleString() : '—'} · 原始条数：{health.count ?? '—'}
+              <p>最近字段变化：{health.changes.join('、') || '—'}</p><p>字段：{health.fields.join('、') || '—'}</p></div>}
+          </details>;
+        })}
+      </section>}
       {actionError ? (
         <InlineAlert
           tone="error"

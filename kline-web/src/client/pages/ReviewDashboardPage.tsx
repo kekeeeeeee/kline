@@ -132,7 +132,7 @@ export function ReviewDashboardPage() {
         <div className="flex items-center gap-2">
           <Activity size={15} className="text-up" />
           <h2 className="text-[14px] font-semibold text-terminal-text">大盘宽度与短线情绪复盘</h2>
-          {meta?.status === 'partial' ? <Badge tone="gold">部分字段缺失</Badge> : null}
+          {meta?.status === 'partial' ? <Badge tone="gold">{meta.cacheStatus === 'stale' ? '数据延迟' : '部分字段缺失'}</Badge> : null}
           {live.updatedAt ? <span className="num text-[11px] text-terminal-muted">更新于 {fmtDateTime(live.updatedAt)}</span> : null}
         </div>
         <Btn size="xs" variant="secondary" loading={live.refreshing} onClick={live.refresh}>

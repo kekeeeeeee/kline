@@ -163,6 +163,7 @@ export function PopularityPage({ userId }: { userId: string }) {
           return <button key={id} type="button" className="board-card cursor-pointer text-left" title={info.error ?? label}
             onClick={() => id === 'plates' ? switchTab('plates') : switchTab('detail', id)}>
             <span className="flex justify-between gap-1">{label}<span className="num text-[11px] text-terminal-text-2">{fmtTimeOnly(info.fetchedAt)}</span></span>
+            {info.items && info.error && <span className="text-gold">数据延迟 · 上次有效榜单</span>}
             <span className="mt-1 flex items-baseline justify-between">
               {info.items ? <strong className="text-[15px]">{info.items.length} {id === 'plates' ? '个' : '只'}</strong> : <span className="text-gold">来源不可用</span>}
               {active ? <span className="text-[#96b7ff]">计分 {fmtPct(weights[id] / ranking.total * 100, 1, false)}</span> : id !== 'plates' && !weights[id] ? '已停用' : null}

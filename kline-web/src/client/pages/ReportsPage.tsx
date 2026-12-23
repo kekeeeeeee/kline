@@ -258,6 +258,10 @@ export function ReportsPage({ query }: { query: Record<string, string> }) {
                   <Download size={12} />下载 .md
                 </Btn>
               </div>
+              {!!detail.provenance?.snapshot && <details className="px-4 py-2 border-b border-terminal-border text-xs">
+                <summary className="cursor-pointer text-gold">数据依据 · 生成时快照与缺失维度</summary>
+                <pre className="max-h-64 overflow-auto whitespace-pre-wrap">{JSON.stringify(detail.provenance.snapshot, null, 2)}</pre>
+              </details>}
               <pre className="flex-1 overflow-auto p-4 text-[13px] leading-relaxed text-terminal-text-2 whitespace-pre-wrap font-sans">
                 {detail.body}
               </pre>

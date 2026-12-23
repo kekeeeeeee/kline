@@ -3,12 +3,10 @@ import { Code2, Play, RotateCcw, SlidersHorizontal, TrendingUp } from 'lucide-re
 import { api, errorMessage } from '../api';
 import { useLive } from '../hooks';
 import { classNames, isValidCode } from '../format';
-import { normalizeCandles } from '../market';
-import type { MarketEnvelope, WatchlistResponse } from '../types';
+import type { WatchlistResponse } from '../types';
 import {
   listStrategies,
   resolveStrategyParams,
-  runStrategy,
   type StrategyParamValues,
   type StrategySignal,
 } from '../../shared/strategies/registry';
@@ -79,39 +77,22 @@ export function StrategiesPage() {
     const errors: string[] = [];
 
     try {
-      // 控制并发为 3，避免瞬间打爆上游行情限流
-      let cursor = 0;
-      const worker = async () => {
-        while (cursor < targets.length) {
-          const item = targets[cursor++]!;
-          try {
-            const env = await api<MarketEnvelope>(
-              `/api/market/kline?code=${encodeURIComponent(item.code)}&period=day&adjust=qfq&limit=120`,
-            );
-            const normalized = normalizeCandles(env.data);
-            const rawObj = env.data && typeof env.data === 'object' ? (env.data as Record<string, unknown>) : null;
-            const resolvedName =
-              item.name && item.name !== item.code
-                ? item.name
-                : typeof rawObj?.name === 'string' && rawObj.name.trim()
-                  ? rawObj.name.trim()
-                  : item.code;
-            const signal = runStrategy(
-              activePlugin.id,
-              { code: item.code, name: resolvedName, candles: normalized.candles },
-              currentParams,
-            );
-            out.push(signal);
-          } catch (err) {
-            errors.push(`${item.code}: ${errorMessage(err)}`);
-          }
+      for (let offset = 0; offset < targets.length; offset += 10) {
+        const codes = targets.slice(offset, offset + 10).map(item => item.code);
+        try {
+          const result = await api<{ signals: StrategySignal[]; errors: string[] }>('/api/strategies/scan', {
+            method: 'POST', body: { codes, id: activePlugin.id, params: currentParams }, timeoutMs: 45000,
+          });
+          out.push(...result.signals);
+          errors.push(...result.errors);
+        } catch (error) {
+          errors.push('第 ' + (offset / 10 + 1) + ' 批：' + errorMessage(error));
         }
-      };
-      await Promise.all(Array.from({ length: Math.min(3, targets.length) }, () => worker()));
+      }
       out.sort((a, b) => Number(b.matched) - Number(a.matched) || b.score - a.score);
       setResults(out);
       if (errors.length > 0) setRunError(`部分标的数据拉取失败：${errors.slice(0, 3).join('；')}`);
-      toast(`策略执行完成：共评估 ${out.length} 只标的`, 'success');
+      toast(`策略执行完成：共评估 ${out.length} / ${targets.length} 只标的`, errors.length ? 'warn' : 'success');
     } finally {
       setRunning(false);
     }
@@ -122,7 +103,7 @@ export function StrategiesPage() {
       toast('请先在实时看盘台添加自选股，或使用下方单股检测', 'warn');
       return;
     }
-    void executeTargets(watchItems.slice(0, 20));
+    void executeTargets(watchItems);
   };
 
   const runOnSingle = () => {
@@ -151,6 +132,7 @@ export function StrategiesPage() {
                 <button
                   key={plugin.id}
                   type="button"
+                  disabled={running}
                   onClick={() => { setActiveId(plugin.id); setResults([]); setRunError(''); }}
                   className={classNames(
                     'w-full text-left px-3.5 py-3 transition-colors cursor-pointer border-l-2',
@@ -242,7 +224,7 @@ export function StrategiesPage() {
           <div className="flex flex-wrap items-center justify-between gap-2.5">
             <div className="flex items-center gap-2">
               <Btn variant="primary" size="sm" loading={running} onClick={runOnWatchlist}>
-                <Play size={12} />扫描自选股（{Math.min(watchItems.length, 20)} 只）
+                <Play size={12} />扫描自选股（{watchItems.length} 只）
               </Btn>
             </div>
             <div className="flex items-center gap-1.5">

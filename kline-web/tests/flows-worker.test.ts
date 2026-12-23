@@ -1,0 +1,25 @@
+import { expect, it, vi, afterEach } from 'vitest';
+import { loadBills, loadSeats, loadStockFlow, loadBoards } from '../src/worker/flows.ts';
+import type { MarketBindings } from '../src/worker/market.ts';
+vi.mock('cloudflare:workers', () => ({ DurableObject: class { constructor(public ctx: unknown, public env: unknown) {} } }));
+const flowRow = { TRADE_DATE: '2026-12-23 00:00:00', SECUCODE: '000555.SZ', SECURITY_NAME_ABBR: '测试', TRADE_ID: 1, EXPLANATION: '原因一', BILLBOARD_NET_AMT: -12, BILLBOARD_BUY_AMT: 20, BILLBOARD_SELL_AMT: 32, ACCUM_AMOUNT: 60 };
+afterEach(() => vi.unstubAllGlobals());
+it('东财披露股票编号不是六位代码，席位分页按证券代码二次过滤', async () => {
+  vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+    const url = new URL(input);
+    if (url.searchParams.get('reportName') === 'RPT_DAILYBILLBOARD_DETAILSNEW') return Response.json({ success: true, code: 0, result: { data: [flowRow], count: 1 } });
+    const row = { TRADE_DATE: flowRow.TRADE_DATE, SECURITY_CODE: '000555', TRADE_ID: 4, EXPLANATION: '原因一', OPERATEDEPT_CODE: '1', OPERATEDEPT_NAME: '机构专用', BUY: 20, SELL: 32 };
+    if (url.searchParams.get('reportName') === 'RPT_BILLBOARD_DAILYDETAILSBUY') return Response.json({ success: true, code: 0, result: { data: [row, { ...row, SECURITY_CODE: '000001' }], count: 2 } });
+    return Response.json({ success: true, code: 0, result: { data: [row], count: 1 } });
+  }));
+  expect((await loadBills({} as MarketBindings, '2026-12-23')).data).toMatchObject([{ code: '000555.SZ', net: -12 }]);
+  expect((await loadSeats({} as MarketBindings, '2026-12-23', { code: '000555.SZ', code6: '000555', symbol: 'sz000555', exchange: 'SZ' })).data.items).toHaveLength(1);
+});
+it('分页 totals 变化返回 partial，资金保留负数与明确空值', async () => {
+  vi.stubGlobal('fetch', async (input: string) => {
+    if (input.includes('/api/qt/clist/get')) return Response.json({ rc: 0, data: { total: 201, diff: [{ f12: 'BK1', f14: '一号行业', f62: 10, f184: 2, f3: 1, f204: '领涨', f66: 9, f72: 1, f78: 2, f84: 3 }] } });
+    return Response.json({ rc: 0, data: { code: '600519', klines: ['2026-12-23 15:00,1,-,2,3,4'] } });
+  });
+  expect((await loadBoards({} as MarketBindings, 'industry', 'today')).meta.status).toBe('partial');
+  expect((await loadStockFlow({} as MarketBindings, { code: '600519.SH', code6: '600519', symbol: 'sh600519', exchange: 'SH' }, 'minute')).meta.status).toBe('partial');
+});

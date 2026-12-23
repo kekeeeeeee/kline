@@ -11,6 +11,7 @@ import {
   LogOut,
   ListOrdered,
   ChartNoAxesCombined,
+  LineChart,
   Menu,
   Search,
   Shield,
@@ -33,12 +34,14 @@ import { DailyReviewPage } from './pages/DailyReviewPage';
 import { StatsPage } from './pages/StatsPage';
 import { AuctionPage } from './pages/AuctionPage';
 import { LimitUpPage } from './pages/LimitUpPage';
+import { FlowsPage, LhbPage } from './pages/FlowsPage';
 import { PopularityPage } from './pages/PopularityPage';
 import { StrategiesPage } from './pages/StrategiesPage';
 import { NotesPage } from './pages/NotesPage';
 import { ReportsPage } from './pages/ReportsPage';
 import { AccountPage } from './pages/AccountPage';
 import { AdminPage } from './pages/AdminPage';
+import { ResearchHubPage } from './pages/ResearchHubPage';
 
 export type RouteName =
   | 'terminal'
@@ -47,12 +50,15 @@ export type RouteName =
   | 'stats'
   | 'auction'
   | 'limit-up'
+  | 'lhb'
+  | 'flow'
   | 'popularity'
   | 'strategies'
   | 'notes'
   | 'reports'
   | 'admin'
-  | 'account';
+  | 'account'
+  | 'research';
 
 interface NavMeta {
   path: RouteName;
@@ -76,6 +82,8 @@ const ROUTE_ALIASES: Record<string, RouteName> = {
   statistics: 'stats',
   auction: 'auction',
   'limit-up': 'limit-up',
+  lhb: 'lhb',
+  flow: 'flow',
   popularity: 'popularity',
   strategies: 'strategies',
   strategy: 'strategies',
@@ -87,6 +95,8 @@ const ROUTE_ALIASES: Record<string, RouteName> = {
   admin: 'admin',
   account: 'account',
   security: 'account',
+  research: 'research',
+  'research-hub': 'research',
 };
 
 function parseHash(hash: string): { route: RouteName; query: Record<string, string> } {
@@ -377,6 +387,8 @@ function AppInner() {
         { path: 'terminal', label: '实时看盘', icon: <CandlestickChart size={15} /> },
         { path: 'limit-up', label: '涨停监控', icon: <ChartNoAxesCombined size={15} /> },
         { path: 'popularity', label: '人气榜', icon: <ListOrdered size={15} /> },
+        { path: 'flow', label: '资金流向', icon: <Activity size={15} /> },
+        { path: 'lhb', label: '龙虎榜', icon: <BarChart3 size={15} /> },
         { path: 'overview', label: '情绪复盘', icon: <Activity size={15} /> },
         { path: 'review', label: '板块复盘', icon: <Flame size={15} /> },
         { path: 'stats', label: '基础统计', icon: <BarChart3 size={15} /> },
@@ -387,6 +399,7 @@ function AppInner() {
       label: '策略与研究',
       items: [
         { path: 'strategies', label: '策略实验室', icon: <Cpu size={15} /> },
+        { path: 'research', label: '研究工作台', icon: <LineChart size={15} /> },
         { path: 'notes', label: '复盘笔记', icon: <BookOpen size={15} /> },
         { path: 'reports', label: 'AI 研报', icon: <Sparkles size={15} /> },
       ],
@@ -408,9 +421,12 @@ function AppInner() {
       case 'stats': return <StatsPage />;
       case 'auction': return <AuctionPage />;
       case 'limit-up': return <LimitUpPage />;
+      case 'flow': return <FlowsPage />;
+      case 'lhb': return <LhbPage />;
       case 'popularity': return <PopularityPage key={user.id} userId={user.id} />;
       case 'strategies': return <StrategiesPage />;
-      case 'notes': return <NotesPage />;
+      case 'research': return <ResearchHubPage />;
+      case 'notes': return <NotesPage initialCode={query.code} initialDate={query.date} />;
       case 'reports': return <ReportsPage query={query} />;
       case 'admin': return <AdminPage user={user} />;
       case 'account': return <AccountPage user={user} authLevel={session.authLevel} onRefresh={refreshMe} />;

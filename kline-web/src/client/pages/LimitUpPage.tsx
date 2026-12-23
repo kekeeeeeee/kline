@@ -196,7 +196,7 @@ function LimitView({ date, selectDate }: { date: string; selectDate: (value: str
           <td className={toneClass(s.pct)}>{fmtPct(s.pct)}</td>
           <td>{boardName(s.boards)}{s.statDays !== null && s.statCount !== null && <small>{s.statDays} 天 {s.statCount} 板</small>}</td>
           <td>{money(s.totalMarketCapYuan)}<small>流通 {money(s.floatMarketCapYuan)}</small></td>
-          <td className="board-text">{s.reason ?? '—'}</td>
+          <td className="board-text">{s.reason ?? '—'}{s.clsReason && <div className="text-gold">财联社：{s.clsReason}</div>}</td>
           <td className="board-text">{data.date === today ? <ConceptCell items={concepts[s.code]} name={s.name}/> : '—'}</td>
           <td>{s.firstSealTime ?? '—'}</td><td>{s.lastSealTime ?? '—'}</td><td>{s.brokenCount ?? '—'}</td>
           <td>{money(s.sealFundYuan)}<small>占流通 {fmtPct(s.sealPct, 3, false)}</small></td>

@@ -12,6 +12,8 @@ import { Hono, type Context } from 'hono';
 import { DurableObject } from 'cloudflare:workers';
 import * as M from '../shared/market.ts';
 import * as B from '../shared/boards.ts';
+import { clsPool, clsTypes, coverage, mergeSnapshot, nextRun, rotate } from '../shared/reliability.ts';
+import { recordHealth, type Health } from '../shared/health.ts';
 
 /* ------------------------------------------------------------------ */
 /* 公共类型与常量                                                       */
@@ -32,6 +34,8 @@ const ALLOWED_HOSTS = new Set([
   'proxy.finance.qq.com',
   'push2ex.eastmoney.com',
   'push2.eastmoney.com',
+  'push2his.eastmoney.com',
+  'datacenter-web.eastmoney.com',
   'datacenter.eastmoney.com',
   'x-quote.cls.cn',
   'apphis.longhuvip.com',
@@ -178,7 +182,7 @@ async function fetchBytes(url: URL, options: FetchOptions = {}): Promise<ArrayBu
   }
 }
 
-async function fetchJson(url: URL, options: FetchOptions = {}): Promise<unknown> {
+export async function fetchJson(url: URL, options: FetchOptions = {}): Promise<unknown> {
   const buf = await fetchBytes(url, options);
   try {
     return JSON.parse(new TextDecoder().decode(buf)) as unknown;
@@ -257,14 +261,22 @@ const POOL_PATH: Record<M.PoolKind, { path: string; sort: string; pagesize: stri
   prevZt: { path: 'getYesterdayZTPool', sort: 'zs:desc', pagesize: '5000' },
 };
 
-async function fetchEastmoneyPool<K extends M.PoolKind>(kind: K, date8: string): Promise<M.PoolParseResult<K>> {
+async function fetchCls(kind: keyof typeof clsTypes) {
+  const url = new URL('https://x-quote.cls.cn/quote/index/up_down_analysis');
+  url.search = new URLSearchParams({ app: 'CailianpressWeb', os: 'web', sv: '8.7.9', type: clsTypes[kind], way: 'last_px', rever: '1' }).toString();
+  return fetchJson(url, { headers: { 'User-Agent': UA, Referer: 'https://www.cls.cn/' }, timeoutMs: 5000 });
+}
+
+async function fetchEastmoneyPool<K extends M.PoolKind>(kind: K, date8: string, observe?: (payload: unknown) => void): Promise<M.PoolParseResult<K>> {
   if (!/^\d{8}$/.test(date8) || !M.isoDateFromCompact(date8)) throw new UpstreamError('东财池请求日期无效');
   const conf = POOL_PATH[kind];
   const url = new URL(
     `https://push2ex.eastmoney.com/${conf.path}?ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wz.ztzt&Pageindex=0&pagesize=${conf.pagesize}&sort=${conf.sort}&date=${date8}`,
   );
   const payload = await fetchJson(url, { headers: EM_HEADERS, timeoutMs: 10000 });
-  return M.parseEastmoneyPool(payload, kind);
+  const result = M.parseEastmoneyPool(payload, kind);
+  if (observe && (!result.error || result.items.length)) observe(payload);
+  return result;
 }
 
 async function fetchTencentMinuteSnapshot(ref: M.SecurityRef): Promise<M.IntradaySnapshot> {
@@ -691,6 +703,8 @@ async function savePersistedDailyStats(
 /* ------------------------------------------------------------------ */
 
 type PoolBatchEntry = {
+  fallback?: boolean;
+  stale?: boolean;
   key: string;
   ok: boolean;
   items?: unknown[];
@@ -699,7 +713,6 @@ type PoolBatchEntry = {
   fetchedAt?: string;
 };
 
-type StoredPoolCache = { items: unknown[]; warnings: string[]; fetchedAt: string };
 
 function isIntradaySnapshot(value: unknown): value is M.IntradaySnapshot {
   return M.isRecord(value) &&
@@ -713,38 +726,6 @@ function isIntradaySnapshot(value: unknown): value is M.IntradaySnapshot {
 
 const SHANGHAI_DAY_MS = 24 * 3600 * 1000;
 
-function shanghaiClock(nowMs: number): { day: number; minutes: number; startOfDayUtcMs: number } {
-  const shifted = new Date(nowMs + M.SHANGHAI_OFFSET_MS);
-  return {
-    day: shifted.getUTCDay(),
-    minutes: shifted.getUTCHours() * 60 + shifted.getUTCMinutes(),
-    startOfDayUtcMs: Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate()) - M.SHANGHAI_OFFSET_MS,
-  };
-}
-
-/** 下一次采集的整分钟时刻；非交易时段指向下一个交易时段起点。 */
-function nextCollectionAt(nowMs: number): number {
-  const { day, minutes, startOfDayUtcMs } = shanghaiClock(nowMs);
-  if (day >= 1 && day <= 5) {
-    if (minutes < 9 * 60 + 30) return startOfDayUtcMs + (9 * 60 + 30) * 60000;
-    if (minutes >= 9 * 60 + 30 && minutes < 11 * 60 + 30) {
-      const base = Math.floor(nowMs / 60000) * 60000;
-      return Math.min(base + 60000, startOfDayUtcMs + (11 * 60 + 30) * 60000);
-    }
-    if (minutes >= 11 * 60 + 30 && minutes < 13 * 60) return startOfDayUtcMs + 13 * 60 * 60000;
-    if (minutes >= 13 * 60 && minutes < 15 * 60) {
-      const base = Math.floor(nowMs / 60000) * 60000;
-      return Math.min(base + 60000, startOfDayUtcMs + 15 * 60 * 60000);
-    }
-  }
-  let addDays = 1;
-  let nextDay = (day + 1) % 7;
-  while (nextDay === 0 || nextDay === 6) {
-    addDays++;
-    nextDay = (nextDay + 1) % 7;
-  }
-  return startOfDayUtcMs + addDays * SHANGHAI_DAY_MS + (9 * 60 + 30) * 60000;
-}
 
 /**
  * Durable Object：SQLite 持久化共享缓存 + 分时快照 + 采集订阅。
@@ -806,13 +787,15 @@ export class MarketFeed extends DurableObject<MarketBindings> {
     return true;
   }
 
-  private saveSnapshot(snapshot: M.IntradaySnapshot): void {
+  private saveSnapshot(incoming: M.IntradaySnapshot): M.IntradaySnapshot {
+    const snapshot = mergeSnapshot(this.getSnapshot(incoming.code, incoming.date), incoming);
     this.ctx.storage.sql.exec(
       'INSERT INTO intraday_snapshots (code, trade_date, collected_at, payload) VALUES (?, ?, ?, ?) ON CONFLICT(code, trade_date) DO UPDATE SET collected_at = excluded.collected_at, payload = excluded.payload',
       snapshot.code, snapshot.date, snapshot.collectedAt, JSON.stringify(snapshot),
     );
     const cutoff = M.chinaToday(Date.now() - 45 * SHANGHAI_DAY_MS);
     this.ctx.storage.sql.exec('DELETE FROM intraday_snapshots WHERE trade_date < ?', cutoff);
+    return snapshot;
   }
 
   private getSnapshot(code: string, date: string | null): M.IntradaySnapshot | null {
@@ -830,14 +813,32 @@ export class MarketFeed extends DurableObject<MarketBindings> {
   }
 
   private listSubscriptions(): string[] {
-    const rows = this.ctx.storage.sql.exec('SELECT code FROM intraday_subscriptions ORDER BY updated_at DESC LIMIT 40').toArray();
-    return rows.map((r) => String(r.code));
+    const cutoff = Date.now() - 30 * 60000;
+    this.ctx.storage.sql.exec('DELETE FROM intraday_subscriptions WHERE updated_at < ?', cutoff);
+    const temporary = this.ctx.storage.sql.exec('SELECT code FROM intraday_subscriptions').toArray().map(row => String(row.code));
+    const permanent = this.env.ACTIVE_COLLECTION === '1' ? this.kvGet('watch:codes') : null;
+    return [...new Set([...temporary, ...(Array.isArray(permanent) ? permanent as string[] : [])])];
+  }
+
+  /** 直接从在用账户的自选重建并集，不在公共缓存中记录账户身份。 */
+  private async syncSubscriptions() {
+    if (this.env.ACTIVE_COLLECTION !== '1') return;
+    const codes: string[] = [];
+    let cursor = '';
+    while (true) {
+      const page = await this.env.DB.prepare("SELECT DISTINCT w.code FROM watchlist w JOIN users u ON u.id=w.user_id WHERE u.status='active' AND w.code>? ORDER BY w.code LIMIT 100")
+        .bind(cursor).all<{ code: string }>();
+      codes.push(...page.results.map(row => row.code));
+      if (page.results.length < 100) break;
+      cursor = page.results.at(-1)!.code;
+    }
+    this.kvPut('watch:codes', codes, 7 * 86400);
   }
 
   private async ensureAlarm(): Promise<void> {
-    if (this.listSubscriptions().length === 0) return;
+    if (this.env.ACTIVE_COLLECTION !== '1' && !this.listSubscriptions().length) return;
     const current = await this.ctx.storage.getAlarm();
-    const next = nextCollectionAt(Date.now());
+    const next = nextRun(Date.now());
     if (current === null || current > next) await this.ctx.storage.setAlarm(next);
   }
 
@@ -899,6 +900,11 @@ export class MarketFeed extends DurableObject<MarketBindings> {
         const rows = this.ctx.storage.sql.exec('SELECT trade_date FROM intraday_snapshots WHERE code = ? ORDER BY trade_date DESC LIMIT 45', code).toArray();
         return this.json({ dates: rows.map((row) => String(row.trade_date)) });
       }
+      if (request.method === 'POST' && path === '/intraday/sync') {
+        await this.ctx.blockConcurrencyWhile(() => this.syncSubscriptions());
+        await this.ensureAlarm();
+        return this.json({ ok: true });
+      }
       if (request.method === 'POST' && path === '/intraday/watch') {
         let body: unknown;
         try { body = await request.json(); } catch { return this.json({ error: 'invalid json' }, 400); }
@@ -912,7 +918,6 @@ export class MarketFeed extends DurableObject<MarketBindings> {
             parsed.value.code, now,
           );
         }
-        this.ctx.storage.sql.exec('DELETE FROM intraday_subscriptions WHERE code NOT IN (SELECT code FROM intraday_subscriptions ORDER BY updated_at DESC LIMIT 40)');
         await this.ensureAlarm();
         return this.json({ ok: true, watching: this.listSubscriptions().length });
       }
@@ -954,75 +959,136 @@ export class MarketFeed extends DurableObject<MarketBindings> {
       return { key: 'invalid', ok: false, error: '无效的池请求' };
     }
     const key = `${kind}:${date8}`;
-    const cacheKey = `pool:v1:${key}`;
-    const hit = this.kvGet(cacheKey);
-    // 监控只接受十秒内的当日数据。其他页面仍按原有缓存期限读取。
-    const monitor = raw.monitor === true && date8 === M.chinaToday().replace(/-/g, '');
-    if (M.isRecord(hit) && Array.isArray(hit.items) &&
-        (!monitor || (typeof hit.fetchedAt === 'string' && Date.now() - Date.parse(hit.fetchedAt) < 10_000))) {
-      const stored = hit as unknown as StoredPoolCache;
-      return {
-        key,
-        ok: true,
-        items: stored.items,
-        warnings: Array.isArray(stored.warnings) ? stored.warnings : [],
-        fetchedAt: typeof stored.fetchedAt === 'string' ? stored.fetchedAt : M.nowIso(),
-      };
-    }
+    const cacheKey = 'pool:v2:' + key;
+    const monitor = raw.monitor === true && kind !== 'prevZt' && date8 === M.compactDate8(M.chinaToday());
+    const hit = this.kvGet(cacheKey) as PoolBatchEntry | null;
+    if (hit?.ok) return hit;
     const pending = this.pendingPools.get(key);
-    if (pending) return pending;
-    const task = this.refreshPool(kind, date8, key, cacheKey);
-    this.pendingPools.set(key, task);
-    try {
-      return await task;
-    } finally {
-      this.pendingPools.delete(key);
+    let result: PoolBatchEntry;
+    if (pending) result = await pending;
+    else {
+      const task = this.refreshPool(kind, date8, key, cacheKey);
+      this.pendingPools.set(key, task);
+      try { result = await task; } finally { this.pendingPools.delete(key); }
     }
+    if (result.ok || !monitor) return result;
+    // 备源和旧值仅走监控分支，不能进入基础统计、竞价和正式复盘。
+    const backupKey = 'monitor:' + key;
+    const cached = this.kvGet(backupKey) as PoolBatchEntry | null;
+    if (cached && !cached.stale) return cached;
+    if (cached?.stale && cached.fetchedAt && Date.now() - Date.parse(cached.fetchedAt) < 15000) return cached;
+    const inFlight = this.pendingPools.get(backupKey);
+    if (inFlight) return inFlight;
+    const task = this.backupPool(kind, date8, result);
+    this.pendingPools.set(backupKey, task);
+    try {
+      const backup = await task;
+      if (!backup.stale) this.kvPut(backupKey, backup, 15);
+      return backup;
+    } finally { this.pendingPools.delete(backupKey); }
   }
 
   private async refreshPool(kind: M.PoolKind, date8: string, key: string, cacheKey: string): Promise<PoolBatchEntry> {
+    const cool = this.kvGet('cool:' + key) as PoolBatchEntry | null;
+    if (cool) return cool;
+    const start = Date.now();
     try {
-      const parsed = await fetchEastmoneyPool(kind, date8);
-      const cleaned = M.cleanPool(parsed.items as Array<{ code: string; name: string }>);
-      const warnings = parsed.error ? [parsed.error] : [];
-      if (parsed.items.length === 0 && parsed.error) return { key, ok: false, error: parsed.error };
-      const fetchedAt = M.nowIso();
-      const ttl = date8 < M.chinaToday().replace(/-/g, '') ? 12 * 3600 : 30;
-      this.kvPut(cacheKey, { items: cleaned, warnings, fetchedAt } satisfies StoredPoolCache, ttl);
-      return { key, ok: true, items: cleaned, warnings, fetchedAt };
+      const parsed = await fetchEastmoneyPool(kind, date8, payload => this.observe('东财.' + kind, payload, start));
+      if (parsed.error && !parsed.items.length) throw new UpstreamError(parsed.error);
+      const result = { key, ok: true, items: M.cleanPool(parsed.items), warnings: parsed.error ? [parsed.error] : [], fetchedAt: M.nowIso() };
+      const historical = date8 < M.chinaToday().replace(/-/g, '');
+      if (!parsed.error) {
+        this.kvPut(cacheKey, result, historical ? 43200 : 30);
+        if (!historical) this.kvPut('last:' + key, result, 300);
+      }
+      return result;
     } catch (err) {
-      return { key, ok: false, error: safeErrorText(err, '东财池抓取失败') };
+      const error = safeErrorText(err, '东财池抓取失败');
+      this.observe('东财.' + kind, null, start, error);
+      const failed = { key, ok: false, error };
+      this.kvPut('cool:' + key, failed, 15);
+      return failed;
     }
   }
 
-  /**
-   * 采集 alarm：只在交易时段抓取当前订阅代码的分时并存入 SQLite；
-   * 非交易时段只把 alarm 排到下一个交易时段，不抓取也不伪造数据。
-   */
+  private async backupPool(kind: Exclude<M.PoolKind, 'prevZt'>, date8: string, failed: PoolBatchEntry): Promise<PoolBatchEntry> {
+    const start = Date.now();
+    let reason = '';
+    try {
+      const payload = await fetchCls(kind);
+      const items = clsPool(payload, kind, M.isoDateFromCompact(date8)!);
+      this.observe('财联社.' + kind, payload, start);
+      const result = { key: failed.key, ok: true, items, fetchedAt: M.nowIso(), fallback: true,
+        warnings: [failed.error + '，使用财联社备用来源，缺失字段保持为空'] };
+      this.kvPut('last:' + failed.key, result, 300);
+      return result;
+    } catch (error) {
+      reason = error instanceof Error && error.message.startsWith('财联社') ? error.message : safeErrorText(error, '财联社池不可用');
+      this.observe('财联社.' + kind, null, start, reason);
+    }
+    const old = this.kvGet('last:' + failed.key) as PoolBatchEntry | null;
+    const warning = [failed.error, reason].filter(Boolean).join('；');
+    if (old?.fetchedAt && Date.now() - Date.parse(old.fetchedAt) <= 300000 && M.chinaDateOfIso(old.fetchedAt) === M.chinaToday()) {
+      return { ...old, stale: true, warnings: ['数据延迟：' + warning, ...(old.warnings ?? [])] };
+    }
+    return { ...failed, error: warning };
+  }
+
+  private observe(id: string, payload: unknown, start: number, error?: string) {
+    const now = Date.now();
+    const key = 'health:' + id;
+    const previous = this.kvGet(key) as Health | null;
+    const health = recordHealth(previous, id, payload, start, now, error);
+    this.kvPut(key, health, 7 * 86400);
+  }
+
+  /** 单轮最多四十只，保存游标轮转。盘后与午间只请求有缺口的股票。 */
   async alarm(): Promise<void> {
     const now = Date.now();
-    const subs = this.listSubscriptions();
-    if (subs.length === 0) {
-      await this.ctx.storage.deleteAlarm();
-      return;
-    }
-    if (M.isTradingSession(now)) {
-      for (let i = 0; i < subs.length; i += 4) {
-        const chunk = subs.slice(i, i + 4);
-        await Promise.all(chunk.map(async (code) => {
-          try {
-            const parsed = M.parseSecurityCode(code);
-            if (!parsed.ok) return;
-            const snapshot = await fetchTencentMinuteSnapshot(parsed.value);
-            this.saveSnapshot(snapshot);
-          } catch {
-            // 单只失败不影响其它代码；下个采集周期重试，不写入假数据。
-          }
-        }));
+    const date = M.chinaToday(now);
+    const local = new Date(now + M.SHANGHAI_OFFSET_MS);
+    const minute = local.getUTCHours() * 60 + local.getUTCMinutes();
+    const active = this.env.ACTIVE_COLLECTION === '1';
+    const report = { date, startedAt: M.nowIso(now), total: 0, pending: 0, requested: 0, success: 0, complete: 0, timeouts: 0, reason: '' };
+    try {
+      if (local.getUTCDay() % 6 === 0) return;
+      if (active && (minute === 555 || !this.kvGet('watch:codes'))) await this.syncSubscriptions();
+      const subs = this.listSubscriptions();
+      report.total = subs.length;
+      const repair = [695, 905, 920].includes(minute);
+      if (!subs.length || !(M.isTradingSession(now) || [690, 900].includes(minute) || (active && (repair || minute === 555)))) return;
+      if (!this.kvGet('trading:' + date)) {
+        const calendar = await fetchTencentKline(INDEX_DEFS[0].ref, 3, 'none');
+        if (calendar.bars.at(-1)?.date !== date) { report.reason = '指数日线尚未确认今日开市'; return; }
+        this.kvPut('trading:' + date, true, 86400);
       }
+      if (minute === 555) return;
+      const queue = repair ? subs.filter(code => coverage(this.getSnapshot(code, date)?.points ?? [], minute).gaps.length) : subs;
+      const cursorKey = repair ? 'repair:cursor' : 'watch:cursor';
+      const selected = rotate(queue, String(this.kvGet(cursorKey) ?? ''), 40);
+      report.pending = queue.length - selected.length;
+      report.requested = selected.length;
+      if (selected.length) this.kvPut(cursorKey, selected.at(-1), 86400);
+      await mapLimit(selected, 4, async code => {
+        const parsed = M.parseSecurityCode(code);
+        if (!parsed.ok) return;
+        try {
+          const snapshot = await fetchTencentMinuteSnapshot(parsed.value);
+          if (snapshot.date !== date) { report.reason = '部分分时日期错位'; return; }
+          const saved = this.saveSnapshot(snapshot);
+          report.success++;
+          if (!coverage(saved.points, minute).gaps.length) report.complete++;
+        } catch (error) {
+          report.reason = safeErrorText(error, '部分标的采集失败');
+          if (report.reason.includes('超时')) report.timeouts++;
+        }
+      });
+    } catch (error) {
+      report.reason = safeErrorText(error, '订阅或交易日核验失败');
+    } finally {
+      this.kvPut('collection:latest', { ...report, durationMs: Date.now() - now }, 7 * 86400);
+      await this.ensureAlarm();
     }
-    if (this.listSubscriptions().length > 0) await this.ctx.storage.setAlarm(nextCollectionAt(Date.now()));
-    else await this.ctx.storage.deleteAlarm();
   }
 }
 
@@ -1041,6 +1107,20 @@ function getStub(env: MarketBindings): DurableObjectStub | null {
 }
 
 const INTERNAL_BASE = 'https://market-feed.internal';
+
+export async function syncCollection(env: MarketBindings) {
+  if (env.ACTIVE_COLLECTION !== '1') return;
+  try {
+    const response = await getStub(env)?.fetch(INTERNAL_BASE + '/intraday/sync', { method: 'POST' });
+    if (!response?.ok) throw new Error();
+  } catch {
+    console.warn('主动采集订阅同步失败，等待下次核对');
+  }
+}
+
+marketRoutes.get('/collection/status', async context => context.json({
+  enabled: context.env.ACTIVE_COLLECTION === '1', latest: await kvGetJson(context.env, 'collection:latest'),
+}));
 
 async function kvGetJson<T>(env: MarketBindings, key: string): Promise<T | null> {
   const stub = getStub(env);
@@ -1069,6 +1149,16 @@ async function kvPutJson(env: MarketBindings, key: string, value: unknown, ttlSe
   }
 }
 
+export async function sourceHealth(env: MarketBindings) {
+  const ids = [...Object.keys(POOL_PATH).map(kind => '东财.' + kind), '财联社.zt', '财联社.zb', '财联社.dt'];
+  const values = await kvBatchGet<Health>(env, ids.map(id => 'health:' + id));
+  const cutoff = Math.floor(Date.now() / 3600000) - 24;
+  return ids.map(id => {
+    const health = values['health:' + id];
+    return { id, health: health ? { ...health, hours: health.hours.filter(item => item.hour > cutoff) } : null };
+  });
+}
+
 async function kvBatchGet<T>(env: MarketBindings, keys: readonly string[]): Promise<Record<string, T | null>> {
   const out: Record<string, T | null> = {};
   if (keys.length === 0) return out;
@@ -1092,13 +1182,47 @@ async function kvBatchGet<T>(env: MarketBindings, keys: readonly string[]): Prom
   return out;
 }
 
-/** 读取/写入完整响应缓存；只缓存 `status === 'ok'` 的结果，避免固化部分失败。 */
-async function withCache<T>(env: MarketBindings, key: string, ttlSeconds: number, loader: () => Promise<M.MarketEnvelope<T>>): Promise<M.MarketEnvelope<T>> {
-  const hit = await kvGetJson<M.MarketEnvelope<T>>(env, key);
-  if (hit && M.isRecord(hit) && M.isRecord(hit.meta) && hit.data !== null) return hit;
-  const fresh = await loader();
-  if (fresh.meta.status === 'ok' && fresh.data !== null) await kvPutJson(env, key, fresh, ttlSeconds);
-  return fresh;
+const pendingLoads = new Map<string, Promise<M.MarketEnvelope<unknown>>>();
+
+/** 仅合并公共行情，私有用户数据不得进入此缓存。冷却期间仍按当前时刻检查旧值。 */
+export async function withCache<T>(env: MarketBindings, key: string, ttlSeconds: number,
+  loader: () => Promise<M.MarketEnvelope<T>>, maxSeconds = ttlSeconds,
+  mode: 'quote' | 'today' | 'history' = 'today'): Promise<M.MarketEnvelope<T>> {
+  const pending = pendingLoads.get(key);
+  if (pending) return pending as Promise<M.MarketEnvelope<T>>;
+  const load = async (): Promise<M.MarketEnvelope<T>> => {
+    const failureKey = 'failed:' + key;
+    const values = await kvBatchGet<M.MarketEnvelope<T>>(env, [key, key + ':last', failureKey]);
+    const live = values[key];
+    const hit = live?.data != null && live.meta?.status === 'ok' ? live : values[key + ':last'];
+    const now = Date.now();
+    if (live?.data != null && live.meta?.status === 'ok' && now >= Date.parse(live.meta.fetchedAt) &&
+        now - Date.parse(live.meta.fetchedAt) < ttlSeconds * 1000 && (mode === 'history' || M.chinaDateOfIso(live.meta.fetchedAt) === M.chinaToday(now))) return live;
+    let failed = values[failureKey];
+    if (!failed || M.chinaDateOfIso(failed.meta.fetchedAt) !== M.chinaToday(now)) {
+      try {
+        const fresh = await loader();
+        if (fresh.data !== null) {
+          if (fresh.meta.status === 'ok') {
+            await Promise.all([kvPutJson(env, key, fresh, ttlSeconds), kvPutJson(env, key + ':last', fresh, maxSeconds)]);
+          }
+          return fresh;
+        }
+        failed = fresh;
+      } catch (error) {
+        if (!(error instanceof UpstreamError)) throw error;
+        failed = { data: null, meta: unavailableMeta(hit?.meta.source ?? key.split(':')[0], [error.message]) };
+      }
+      await kvPutJson(env, failureKey, failed, Math.min(ttlSeconds, 30));
+    }
+    if (!hit || maxSeconds <= ttlSeconds) return failed;
+    if (mode === 'quote' && !(hit.data as M.QuotesData | null)?.quotes.every(quote => quote.time && M.chinaDateOfIso(quote.time) === M.chinaToday() &&
+        Date.parse(quote.time) <= Date.now() && Date.now() - Date.parse(quote.time) <= maxSeconds * 1000)) return failed;
+    return M.staleEnvelope(hit, failed.meta, maxSeconds, mode, Date.now());
+  };
+  const task = load();
+  pendingLoads.set(key, task);
+  try { return await task; } finally { pendingLoads.delete(key); }
 }
 
 export async function fetchPoolsViaStore(
@@ -1268,7 +1392,7 @@ marketRoutes.get('/quotes', async (c) => {
       const asOf = times.length ? times[times.length - 1] : null;
       const data: M.QuotesData = { quotes: result.quotes, requested: refs.length, returned: result.quotes.length };
       return { data, meta: okMeta(source, asOf, fetchedAt, errors) };
-    });
+    }, 60, 'quote');
     if (envelope.data === null) return jsonResponse(502, null, envelope.meta);
     return jsonResponse(200, envelope.data, envelope.meta);
   } catch (err) {
@@ -1440,7 +1564,7 @@ marketRoutes.get('/overview', async (c) => {
         analytics,
       };
       return { data, meta: okMeta(source, asOf, fetchedAt, errors) };
-    });
+    }, 300, 'history');
     if (envelope.data === null) return jsonResponse(502, null, envelope.meta);
     return jsonResponse(200, envelope.data, envelope.meta);
   } catch (err) {
@@ -1468,7 +1592,7 @@ async function replayResponse(c: MarketContext): Promise<Response> {
       `${parsed.value.code}${date ? ` 在 ${date}` : ''} 没有已采集的分时快照；/replay 与带 date 的 /intraday 只查询已采集数据，不会实时抓取或补造历史分时`,
     ]));
   }
-  const data: M.IntradayData = { ...snapshot, origin: 'stored' };
+  const data = { ...snapshot, origin: 'stored', coverage: coverage(snapshot.points) };
   return jsonResponse(200, data, {
     source,
     asOf: intradayAsOf(snapshot),
@@ -1830,7 +1954,7 @@ async function handleStats(c: MarketContext, forceCsv: boolean): Promise<Respons
     }
     // 给统计整包加 45s 共享缓存，避免切换页签与 60s 轮询反复触发 40+ 次上游请求
     const cacheKey = `stats:v2:${days}`;
-    const envelope = await withCache<M.StatsData>(c.env, cacheKey, 45, () => loadStatsEnvelope(c.env, days));
+    const envelope = await withCache<M.StatsData>(c.env, cacheKey, 45, () => loadStatsEnvelope(c.env, days), 7 * 86400, 'history');
     if (envelope.data === null) return jsonResponse(502, null, envelope.meta);
     if (csv) {
       const body = M.statsToCsv(envelope.data.rows);
@@ -1989,7 +2113,7 @@ marketRoutes.get('/auction', async (c) => {
 const HOT_HEADERS = { 'User-Agent': UA, Referer: 'https://eq.10jqka.com.cn/' };
 const HOT_BASE = 'https://eq.10jqka.com.cn/open/api/hot_list/v1/';
 
-async function tradingDates(env: MarketBindings): Promise<string[]> {
+export async function tradingDates(env: MarketBindings): Promise<string[]> {
   const key = 'monitor:calendar:' + M.chinaToday();
   const cached = await kvGetJson<string[]>(env, key);
   if (cached?.length) return cached;
@@ -2080,6 +2204,16 @@ marketRoutes.get('/limit-up', async (c) => {
     if (zt?.length && Object.values(data.stats).includes(null)) errors.push('涨停池部分统计字段缺失');
     const meta = okMeta(source + (date === M.chinaToday() ? '+x-quote.cls.cn' : '+历史统计'), null,
       pools.get('zt:' + date8)?.fetchedAt ?? M.nowIso(), errors);
+    const entries = [...pools.values()];
+    if (entries.some(entry => entry.fallback)) {
+      meta.fallback = true;
+      meta.source = source + '+x-quote.cls.cn';
+    }
+    const delayed = entries.filter(entry => entry.stale && entry.fetchedAt);
+    if (delayed.length) {
+      meta.cacheStatus = 'stale';
+      meta.fetchedAt = delayed.map(entry => entry.fetchedAt!).sort()[0];
+    }
     return jsonResponse(200, data, meta);
   } catch (err) {
     return failFromError(err, source);
@@ -2120,24 +2254,19 @@ marketRoutes.get('/limit-up/concepts', async (c) => {
 });
 
 async function loadRanking<T>(env: MarketBindings, id: B.Source | 'plates', task: () => Promise<T[] | null>): Promise<B.Ranking<T>> {
-  const key = 'popularity:v1:' + id;
-  const hit = await kvGetJson<B.Ranking<T>>(env, key);
-  if (hit && M.chinaDateOfIso(hit.fetchedAt) === M.chinaToday()) return hit;
-  try {
-    const items = await task();
-    if (!items?.length) throw new UpstreamError('未返回有效榜单');
-    const result = { items, fetchedAt: M.nowIso(), error: null };
-    await kvPutJson(env, key, result, 300);
-    return result;
-  } catch (err) {
-    const failed = { items: null, fetchedAt: M.nowIso(), error: safeErrorText(err, '榜单获取失败') };
-    // 雪球公开接口可能拒绝匿名请求，短期记录失败以免所有用户重复请求。
-    await kvPutJson(env, key, failed, 30);
-    return failed;
-  }
+  const result = await withCache<T[]>(env, 'popularity:v2:' + id, 300, async () => {
+    try {
+      const items = await task();
+      if (!items?.length) throw new UpstreamError('未返回有效榜单');
+      return { data: items, meta: okMeta(id, null, M.nowIso(), []) };
+    } catch (err) {
+      return { data: null, meta: unavailableMeta(id, [safeErrorText(err, '榜单获取失败')]) };
+    }
+  }, 1800);
+  return { items: result.data, fetchedAt: result.meta.fetchedAt, error: result.meta.errors.join('；') || null };
 }
 
-async function loadLists(env: MarketBindings): Promise<B.Lists> {
+export async function loadLists(env: MarketBindings): Promise<B.Lists> {
   const pairs = await Promise.all(B.sourceIds.map(async (id) => {
     const result = await loadRanking(env, id, async () => {
       let payload: unknown;
@@ -2178,19 +2307,25 @@ marketRoutes.get('/popularity', async (c) => {
     const codes = new Set(Object.values(lists).flatMap((list) => list.items?.map((item) => item.code) ?? []));
     const refs = codes.size ? M.parseSecurityCodes([...codes].join(','), { max: 400 }).items : [];
     const date8 = date && M.compactDate8(date);
-    const [quoteResult, pools] = await Promise.all([
+    const [quoteSettled, poolsSettled] = await Promise.allSettled([
       fetchTencentQuotes(refs),
-      date8 && codes.size ? fetchPoolsViaStore(c.env, [{ kind: 'zt', date: date8 }]) : null,
+      date8 && codes.size ? fetchPoolsViaStore(c.env, [{ kind: 'zt', date: date8 }]) : Promise.resolve(null),
     ]);
+    const quoteResult = quoteSettled.status === 'fulfilled' ? quoteSettled.value : { quotes: [] as M.TencentQuote[], errors: [safeErrorText(quoteSettled.reason, '榜单报价暂不可用')] };
+    const pools = poolsSettled.status === 'fulfilled' ? poolsSettled.value : null;
     const quotes: B.PopularityData['quotes'] = {};
     for (const { code, name, pct, time } of quoteResult.quotes) {
       quotes[code] = { name, time, pct: date && (!time || M.chinaDateOfIso(time) !== date) ? null : pct };
     }
     if (refs.some((ref) => quotes[ref.code]?.pct == null)) errors.push('部分个股缺少当日腾讯报价');
     if (codes.size && !date) errors.push('交易日历不可用，涨停状态未核验');
+    if (quoteSettled.status === 'rejected') errors.push(...quoteResult.errors);
     const zt = pools && date8 ? poolItems(pools, 'zt', date8, errors) : null;
     const data: B.PopularityData = { lists, plates, quotes, limitCodes: zt?.map((s) => s.code) ?? null, date };
-    const meta = codes.size || plates.items ? okMeta(source, null, M.nowIso(), errors) : unavailableMeta(source, errors);
+    const meta = codes.size || plates.items ? okMeta(source, quoteResult.quotes.map(item => item.time).filter((time): time is string => !!time).sort().at(-1) ?? null, M.nowIso(), errors) : unavailableMeta(source, errors);
+    if (quoteSettled.status === 'rejected') meta.status = 'partial';
+    if (pools && [...pools.values()].some(entry => entry.fallback)) { meta.fallback = true; meta.source += '+x-quote.cls.cn'; }
+    if (poolsSettled.status === 'rejected') { meta.errors.push('涨停状态未核验'); meta.status = 'partial'; }
     return jsonResponse(200, data, meta);
   } catch (err) {
     return failFromError(err, source);

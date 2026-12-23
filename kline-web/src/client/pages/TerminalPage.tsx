@@ -50,6 +50,7 @@ import { OrderBookPanel } from '../components/OrderBookPanel';
 import { QuickNoteDrawer } from '../components/QuickNoteDrawer';
 import { Badge, Btn, ConfirmModal, EmptyBox, ErrorBox, InlineAlert, Spinner, useToast } from '../components/TerminalPrimitives';
 
+import { StockFunds } from './FlowsPage';
 type ChartMode = 'intraday' | 'day' | 'week' | 'month' | 'replay';
 type Adjust = 'qfq' | 'hfq' | 'none';
 type SortMode = 'custom' | 'pctDesc' | 'pctAsc';
@@ -89,7 +90,7 @@ function InlineReplayView({ code, name }: { code: string; name?: string }) {
   const [datesLoading, setDatesLoading] = useState(true);
   const [datesError, setDatesError] = useState<unknown>(null);
   const [selectedDate, setSelectedDate] = useState('');
-  const [envelope, setEnvelope] = useState<MarketEnvelope<{ points?: IntradayPoint[]; prevClose?: number | null; name?: string }> | null>(null);
+  const [envelope, setEnvelope] = useState<MarketEnvelope<{ points?: IntradayPoint[]; prevClose?: number | null; name?: string; coverage?: { actual: number; expected: number; gaps: string[] } }> | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<unknown>(null);
   const [cursor, setCursor] = useState(0);
@@ -250,6 +251,9 @@ function InlineReplayView({ code, name }: { code: string; name?: string }) {
 
       <div className="flex flex-wrap items-center gap-3 border-t border-terminal-border bg-terminal-panel px-3 py-1.5 text-[11px]">
         <span className="num text-terminal-muted">进度 {cursor}/{total}</span>
+        {!loading && !loadError && envelope?.data?.coverage && <span className="num text-terminal-muted" title={envelope.data.coverage.gaps.join('、')}>
+          全天覆盖 {envelope.data.coverage.actual}/{envelope.data.coverage.expected} 分钟 · 缺口 {envelope.data.coverage.gaps.length} 段
+        </span>}
         <input
           type="range"
           min={0}
@@ -283,6 +287,7 @@ export function TerminalPage({ query }: { query: Record<string, string> }) {
   const [activeCode, setActiveCode] = useState(initialCode);
   const [activeName, setActiveName] = useState(isValidCode(queryCode) ? query.name || '' : '贵州茅台');
   const [mode, setMode] = useState<ChartMode>('day');
+  const [showFunds, setShowFunds] = useState(false);
   const [adjust, setAdjust] = useState<Adjust>('qfq');
   const [mainInd, setMainInd] = useState<MainIndicator>('MA');
   const [subInd, setSubInd] = useState<SubIndicator>('VOL');
@@ -617,7 +622,10 @@ export function TerminalPage({ query }: { query: Record<string, string> }) {
 
         <div className="border-t border-terminal-border px-3 py-1.5 text-[10px] text-terminal-muted flex items-center justify-between">
           <span>↑/↓ 键盘切股</span>
-          <span>{quotesLive.updatedAt ? fmtDateTime(quotesLive.updatedAt) : '等待刷新'}</span>
+          <span className={quotesLive.data?.meta?.cacheStatus === 'stale' ? 'text-gold' : ''}>
+            {quotesLive.data?.meta?.cacheStatus === 'stale' && '数据延迟 · '}
+            {quotesLive.data?.meta?.fetchedAt ? fmtDateTime(quotesLive.data.meta.fetchedAt) : '等待刷新'}
+          </span>
         </div>
       </aside>
 
@@ -860,7 +868,11 @@ export function TerminalPage({ query }: { query: Record<string, string> }) {
 
       {/* ==================== 右栏：五档盘口 + 个股复盘速记 ==================== */}
       <aside className="hidden xl:flex w-[276px] shrink-0 flex-col border-l border-terminal-border bg-terminal-panel overflow-y-auto">
-        <OrderBookPanel quote={activeQuote} />
+        <div className="flex gap-1 p-2">
+          <Btn size="xs" variant={showFunds ? 'secondary' : 'primary'} onClick={() => setShowFunds(false)}>盘口</Btn>
+          <Btn size="xs" variant={showFunds ? 'primary' : 'secondary'} onClick={() => setShowFunds(true)}>资金</Btn>
+        </div>
+        {showFunds ? <StockFunds key={activeCode} code={activeCode}/> : <OrderBookPanel quote={activeQuote} />}
         <QuickNoteDrawer code={activeCode} name={displayName} />
       </aside>
 

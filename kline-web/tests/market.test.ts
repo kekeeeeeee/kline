@@ -29,11 +29,29 @@ import {
   parseKaipanlaZhiShuRankingPayload,
   parseKaipanlaZtePayload,
   statsToCsv,
+  staleEnvelope,
   type StatsDayInput,
   type ZtPoolStock,
 } from '../src/shared/market.ts';
 
 const REF = { code: '600519.SH', exchange: 'SH', symbol: 'sh600519', code6: '600519' };
+
+describe('行情缓存降级', () => {
+  it('实时加载失败时保留同交易日最近有效数据并标记 stale', () => {
+    const stored = { data: { value: 42 }, meta: { source: 'test', asOf: '2026-12-23T02:00:00.000Z', fetchedAt: '2026-12-23T02:00:05.000Z', status: 'ok', errors: [] } };
+    const result = staleEnvelope(stored, { source: 'test', asOf: null, fetchedAt: '2026-12-23T02:01:00.000Z', status: 'unavailable', errors: ['上游超时'] });
+    expect(result.data).toEqual({ value: 42 });
+    expect(result.meta.status).toBe('partial');
+    expect(result.meta.cacheStatus).toBe('stale');
+    expect(result.meta.errors).toContain('上游超时');
+    expect(result.meta.fetchedAt).toBe(stored.meta.fetchedAt);
+    expect(result.meta.asOf).toBe(stored.meta.asOf);
+    for (const fetchedAt of ['2026-12-23T02:01:06Z', '2026-12-23T01:59:59Z', '2026-12-24T02:00:06Z']) {
+      const failed = { source: 'test', asOf: null, fetchedAt, status: 'unavailable' as const, errors: ['失败'] };
+      expect(staleEnvelope(stored, failed).data).toBeNull();
+    }
+  });
+});
 
 describe('周/月K聚合与分时回放', () => {
   const bars = [
