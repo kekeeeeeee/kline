@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   aggregateFermentedThemes,
   aggregateKplPrimaryThemes,
+  aggregateReviewThemes,
   buildThemeDailyReview,
   computeCycleDayIndex,
   dailyReviewToCsv,
@@ -296,6 +297,16 @@ describe('启动日专项、周期跟踪与退潮判定', () => {
 });
 
 describe('开盘啦主板块归因与跟踪数量收紧', () => {
+  it('按原因标签拆分聚合，去重同股并应用严格门槛和噪声过滤', () => {
+    const ztPool = Array.from({ length: 10 }, (_, index) => makeZt({ code: `0000${String(index + 1).padStart(2, '0')}.SZ`, name: `样本${index}` }));
+    const kplItems = ztPool.map((stock, index) => ({ code6: stock.code.slice(0, 6), name: stock.name, plateName: '', plateId: '',
+      reasonTags: index < 9 ? ['华为昇腾', '国产替代/量子科技', '融资融券'] : ['华为昇腾'], boardsText: '首板', boards: 1 }));
+    const result = aggregateReviewThemes([...ztPool, ztPool[0]!], kplItems);
+    expect(result.candidates.map((candidate) => [candidate.themeName, candidate.ztCount])).toEqual([
+      ['华为昇腾', 10], ['国产替代', 9], ['量子科技', 9],
+    ]);
+    expect(result.filteredBroadThemes.map((theme) => theme.themeName)).toContain('融资融券');
+  });
   it('开盘啦主板块归因按单股唯一归属、过滤宽泛/ST标签并结合强度排序', () => {
     const ztPool = Array.from({ length: 10 }, (_, i) =>
       makeZt({ code: `0000${String(i + 1).padStart(2, '0')}.SZ`, name: `股票${i + 1}` }),

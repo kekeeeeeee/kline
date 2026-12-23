@@ -142,6 +142,8 @@ export type ThemeAttributionMeta = {
   memberTotalCount?: number | null;
   rawZtCount?: number | null;
   memberSource?: MemberSourceKind | null;
+  /** 启动归因证据来源，可同时包含开盘啦标签与东财 F10。 */
+  sources?: Array<'kpl_reason' | 'em_f10'>;
 };
 
 /* ------------------------------------------------------------------ */
@@ -275,6 +277,8 @@ export type ThemeDailyReviewItem = {
   memberTotalCount?: number | null;
   rawZtCount?: number | null;
   memberSource?: MemberSourceKind | null;
+  /** 启动归因证据来源。 */
+  attributionSources?: Array<'kpl_reason' | 'em_f10'>;
 };
 export type ThemeCycleSummary = {
   id: string;
@@ -427,7 +431,53 @@ export type FermentedThemeCandidate = {
   memberTotalCount?: number | null;
   rawZtCount?: number | null;
   attributionSource?: AttributionSource;
+  memberSource?: MemberSourceKind | null;
+  /** 启动候选命中的上游来源。 */
+  sources?: Array<'kpl_reason' | 'em_f10'>;
 };
+
+/** 按开盘啦历史原因标签聚合启动日涨停股，避免主板块字段漏掉次级题材。 */
+export function aggregateReviewThemes(
+  ztPool: readonly ZtPoolStock[], kplItems: readonly KaipanlaDaBanItem[],
+  conceptsByCode: Readonly<Record<string, readonly string[]>> = {},
+  kplRankings: readonly KaipanlaPlateRankItem[] = [],
+  minZtExclusive: number = REVIEW_THRESHOLDS.startZtExclusive,
+): { candidates: FermentedThemeCandidate[]; coveredZt: number; filteredBroadThemes: FilteredBroadTheme[] } {
+  const cleaned = cleanPool(ztPool);
+  const byCode = new Map<string, KaipanlaDaBanItem>();
+  for (const item of kplItems) if (item.code6 && !byCode.has(item.code6)) byCode.set(item.code6, item);
+  const groups = new Map<string, { stocks: Map<string, ZtPoolStock>; sources: Set<'kpl_reason' | 'em_f10'> }>();
+  const filtered = new Map<string, Set<string>>();
+  let coveredZt = 0;
+  for (const stock of cleaned) {
+    const code = code6Of(stock.code);
+    const kpl = byCode.get(code);
+    if (kpl) coveredZt++;
+    const names = new Map<string, Set<'kpl_reason' | 'em_f10'>>();
+    const add = (raw: string, source: 'kpl_reason' | 'em_f10') => {
+      const name = raw.trim();
+      if (!name) return;
+      const sources = names.get(name) ?? new Set<'kpl_reason' | 'em_f10'>();
+      sources.add(source); names.set(name, sources);
+    };
+    for (const raw of kpl?.reasonTags ?? []) for (const name of raw.split(/[、，,；;|+／\/]+/)) add(name, 'kpl_reason');
+    for (const name of conceptsByCode[code] ?? []) add(name, 'em_f10');
+    for (const [name, sources] of names) {
+      if (isBroadOrNoiseBoard(name)) { const bucket = filtered.get(name) ?? new Set<string>(); bucket.add(stock.code); filtered.set(name, bucket); continue; }
+      const bucket = groups.get(name) ?? { stocks: new Map<string, ZtPoolStock>(), sources: new Set<'kpl_reason' | 'em_f10'>() };
+      bucket.stocks.set(stock.code, stock); for (const source of sources) bucket.sources.add(source); groups.set(name, bucket);
+    }
+  }
+  const ranks = buildKplStrengthLookup(kplRankings);
+  const filteredBroadThemes = [...filtered.entries()].map(([themeName, stocks]) => ({ themeName, rawZtCount: stocks.size, memberTotalCount: null, reason: '宽泛/噪声标签' }));
+  const candidates = [...groups.entries()].filter(([, group]) => group.stocks.size > minZtExclusive).map(([themeName, group]) => {
+    const rank = ranks.get(themeName) ?? ranks.get(normalizeThemeKey(themeName));
+    return { themeName, ztCount: group.stocks.size, ztStocks: [...group.stocks.values()], plateId: rank?.plateId ?? null,
+      kplStrength: rank?.strength ?? null, memberTotalCount: null, rawZtCount: group.stocks.size, attributionSource: 'kpl_his' as const,
+      sources: (['kpl_reason', 'em_f10'] as const).filter((source) => group.sources.has(source)) };
+  }).sort((a, b) => b.ztCount - a.ztCount || (b.kplStrength ?? -1) - (a.kplStrength ?? -1) || a.themeName.localeCompare(b.themeName));
+  return { candidates, coveredZt, filteredBroadThemes };
+}
 
 function normalizeThemeKey(name: string): string {
   return name.trim().replace(/概念$/, '');
@@ -1094,6 +1144,8 @@ export function renderDailyReviewMarkdown(input: {
         : attributionLabelCn(item.attributionSource)
           ? `- **单股唯一归属**：${attributionLabelCn(item.attributionSource)}，启动日锁定 ${item.membersCount} 只涨停股`
           : '- **原有跟踪**');
+      if (item.memberSource === 'zt_only') lines.push(`- **成员口径**：启动日命中涨停股 ${item.membersCount} 只（名单已锁定）`);
+      if (item.attributionSources?.length) lines.push(`- **归因来源**：${item.attributionSources.map((source) => source === 'kpl_reason' ? '开盘啦原因标签' : '东财 F10 概念').join(' + ')}`);
       if (item.fadeReason) {
         lines.push(`- **退潮触发**：${item.fadeReason}`);
       }
@@ -1234,7 +1286,7 @@ export function dailyReviewToCsv(items: readonly ThemeDailyReviewItem[]): string
       item.association?.primaryZtCount ?? null,
       item.association?.matchedZtCount ?? null,
       item.association?.overlapPct ?? null,
-      item.notes.join('；'),
+      [item.notes.join('；'), item.attributionSources?.map((source) => source === 'kpl_reason' ? '开盘啦原因标签' : '东财F10概念').join(' + '), item.memberSource === 'zt_only' ? '成员口径：启动日命中涨停股' : null].filter(Boolean).join('；'),
     ];
     lines.push(cells.map(csvCell).join(','));
   }

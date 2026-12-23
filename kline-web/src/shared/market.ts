@@ -1469,10 +1469,11 @@ export function parseKaipanlaDaBanListPayload(payload: unknown): { items: Kaipan
     const boards = row.length > 10 ? toFiniteNumber(row[10]) : null;
     const reasonRaw = row.length > 11 ? String(row[11] ?? '') : '';
     const reasonTags = reasonRaw
-      .split(/[、,，+]+/)
+      .split(/[、,，；;|+／/]+/)
       .map((s) => s.trim())
       .filter(Boolean);
-    items.push({ code6, name, plateName, plateId, reasonTags, boardsText, boards });
+    const uniqueReasonTags = [...new Set(reasonTags)];
+    items.push({ code6, name, plateName, plateId, reasonTags: uniqueReasonTags, boardsText, boards });
   }
   return { items, ok: true };
 }

@@ -107,6 +107,11 @@ function memberSourceLabel(source?: string | null): string | null {
   return null;
 }
 
+function attributionSourcesLabel(sources?: Array<'kpl_reason' | 'em_f10'>): string | null {
+  if (!sources?.length) return null;
+  return sources.map((source) => source === 'kpl_reason' ? '开盘啦原因标签' : '东财 F10 概念').join(' + ');
+}
+
 function ThemeDetailCard({
   item,
   onOpenTrajectory,
@@ -136,6 +141,7 @@ function ThemeDetailCard({
           <span className="num text-[11px] text-terminal-muted">
             第 {item.cycleNo} 轮 · 启动日 {item.startDate} · 锁定成分 {item.membersCount} 只
             {item.memberSource && memberSourceLabel(item.memberSource) ? `（${memberSourceLabel(item.memberSource)}）` : ''}
+            {attributionSourcesLabel(item.attributionSources) ? ` · 来源：${attributionSourcesLabel(item.attributionSources)}` : ''}
             {!item.membersComplete ? '（分页截断）' : ''}
           </span>
         </div>
@@ -870,6 +876,8 @@ export function DailyReviewPage() {
               <span className="num">启动日：{trajectory.cycle.startDate}</span>
               <span className="num">最近跟踪：{trajectory.cycle.lastTradeDate}</span>
               <span className="num">共 {trajectory.history.length} 个交易日</span>
+              {trajectory.history[0]?.memberSource ? <Badge tone="accent">{memberSourceLabel(trajectory.history[0].memberSource)} · {trajectory.history[0].membersCount} 只</Badge> : null}
+              {attributionSourcesLabel(trajectory.history[0]?.attributionSources) ? <span className="text-terminal-muted">来源：{attributionSourcesLabel(trajectory.history[0]?.attributionSources)}</span> : null}
               {trajectory.cycle.fadeReason ? (
                 <span className="text-down">退潮原因：{trajectory.cycle.fadeReason}</span>
               ) : null}

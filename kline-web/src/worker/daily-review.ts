@@ -15,6 +15,8 @@ import {
   INDEX_DEFS,
   fetchKaipanlaHisDaBanList,
   fetchKaipanlaZhiShuRanking,
+  fetchCoreThemeSnapshot,
+  fetchThemeMemberCounts,
   fetchPoolsViaStore,
   fetchTencentKline,
   fetchTencentQuotes,
@@ -36,6 +38,8 @@ const REVIEW_SOURCE = 'apphis.longhuvip.com+apphq.longhuvip.com+push2ex.eastmone
 const MAX_ACTIVE_THEMES_PER_RUN = 5;
 const MAX_NEW_START_THEMES_PER_DAY = R.REVIEW_THRESHOLDS.maxNewStartThemesPerDay;
 const MAX_FERMENTED_DISPLAY = R.REVIEW_THRESHOLDS.maxFermentedDisplay;
+// 与原 F10 精准成分口径一致，避免超大概念成为跟踪候选。
+const MAX_F10_THEME_MEMBERS = 250;
 const MAX_KLINE_VERIFICATIONS = 40;
 const TRACKING_LIMIT_ARCHIVE_REASON = '跟踪数量收紧，按启动涨停家数归档低优先级周期';
 
@@ -188,6 +192,7 @@ function withAttribution(item: R.ThemeDailyReviewItem, meta?: R.ThemeAttribution
     memberTotalCount: meta.memberTotalCount ?? null,
     rawZtCount: meta.rawZtCount ?? null,
     memberSource: meta.memberSource ?? null,
+    attributionSources: meta.sources,
   };
 }
 
@@ -459,18 +464,55 @@ export async function runDailyReviewJob(
   const primaryResult = kplDaban.ok && kplDaban.items.length > 0
     ? R.aggregateKplPrimaryThemes(ztPool, kplDaban.items, kplRankings)
     : null;
+  const reasonResult = kplDaban.ok && kplDaban.items.length > 0
+    ? R.aggregateReviewThemes(ztPool, kplDaban.items, {}, kplRankings)
+    : null;
+  let f10Candidates: R.FermentedThemeCandidate[] = [];
+  if (isLatestTradingDay && kplDaban.ok && kplDaban.items.length > 0) {
+    try {
+      const snapshot = await fetchCoreThemeSnapshot(ztPool);
+      if (snapshot.truncated) errors.push('东财 F10 精准概念分页截断，暂停新增 F10 归因');
+      else {
+        const aggregate = R.aggregateReviewThemes(ztPool, kplDaban.items, snapshot.map, kplRankings);
+        const em = aggregate.candidates.filter((candidate) => candidate.sources?.includes('em_f10'));
+        const totals = await fetchThemeMemberCounts(em.map((candidate) => candidate.themeName));
+        f10Candidates = em.filter((candidate) => {
+          const total = totals[candidate.themeName];
+          if (total == null || total < candidate.ztCount || total > MAX_F10_THEME_MEMBERS) {
+            errors.push(`「${candidate.themeName}」F10 总成分数无法确认或超过上限，已跳过 F10 归因`);
+            return candidate.sources?.includes('kpl_reason') ?? false;
+          }
+          return true;
+        }).map((candidate) => ({ ...candidate, memberTotalCount: totals[candidate.themeName] ?? null }));
+      }
+    } catch {
+      errors.push('东财 F10 精准概念获取失败，原因标签候选仍可独立跟踪');
+    }
+  }
   let candidates = primaryResult?.candidates ?? [];
   let conceptCovered: number | null = primaryResult?.coveredZt ?? null;
   let attributionSource: R.AttributionSource | undefined = primaryResult && primaryResult.coveredZt > 0 ? 'kpl_his' : undefined;
-  const filteredBroadThemes = primaryResult?.filteredBroadThemes ?? [];
+  const filteredBroadThemes = [...(primaryResult?.filteredBroadThemes ?? []), ...(reasonResult?.filteredBroadThemes ?? [])];
   let attributionLabel = '开盘啦单股主板块唯一归属';
-  if (!primaryResult || primaryResult.coveredZt === 0) {
+  if ((!primaryResult || primaryResult.coveredZt === 0) && !reasonResult?.candidates.length) {
     candidates = [];
     conceptCovered = null;
     attributionLabel = '开盘啦单股主板块归属不可用，本轮不新增跟踪';
     errors.push('开盘啦单股主板块归属不可用，未使用其他概念快照替代，本轮不新增板块');
-  } else if (primaryResult.coveredZt < ztPool.length) {
+  } else if (primaryResult && primaryResult.coveredZt < ztPool.length) {
     errors.push(`开盘啦单股主板块仅覆盖 ${primaryResult.coveredZt}/${ztPool.length} 只涨停股，未归属个股不纳入新周期`);
+  }
+  if (reasonResult?.candidates.length || f10Candidates.length) {
+    const byName = new Map(candidates.map((candidate) => [candidate.themeName, candidate]));
+    for (const tagged of [...(reasonResult?.candidates ?? []), ...f10Candidates]) {
+      const existing = byName.get(tagged.themeName);
+      const stocks = new Map([...(existing?.ztStocks ?? []), ...tagged.ztStocks].map((stock) => [stock.code, stock]));
+      byName.set(tagged.themeName, { ...existing, ...tagged, ztCount: stocks.size, ztStocks: [...stocks.values()],
+        sources: [...new Set([...(existing?.sources ?? []), ...(tagged.sources ?? [])])] });
+    }
+    candidates = [...byName.values()].sort((a, b) => b.ztCount - a.ztCount || a.themeName.localeCompare(b.themeName));
+    attributionLabel = '开盘啦主板块 + 历史涨停原因标签' + (isLatestTradingDay ? ' + 东财 F10 精准概念' : '（历史日不使用当前 F10 判定成员）');
+    attributionSource = 'kpl_his';
   }
 
   // 历史重算包含当日退潮的周期，后续已推进的周期只重算当日明细。
@@ -625,9 +667,10 @@ export async function runDailyReviewJob(
       break;
     }
     const memberNameByCode = new Map<string, string>();
+    const allowCrossThemeTagMembers = cand.sources?.includes('kpl_reason') ?? false;
     for (const stock of cand.ztStocks) {
       const parsed = M.parseSecurityCode(stock.code);
-      if (parsed.ok && !M.isStName(stock.name) && !lockedCodes.has(parsed.value.code)) {
+      if (parsed.ok && !M.isStName(stock.name) && (allowCrossThemeTagMembers || !lockedCodes.has(parsed.value.code))) {
         memberNameByCode.set(parsed.value.code, stock.name);
       }
     }
@@ -646,7 +689,8 @@ export async function runDailyReviewJob(
       kplStrength: cand.kplStrength ?? null,
       memberTotalCount: cand.memberTotalCount ?? null,
       rawZtCount: cand.rawZtCount ?? cand.ztCount,
-      memberSource: 'zt_only',
+      memberSource: cand.sources?.includes('kpl_reason') ? 'zt_only' : cand.memberSource ?? 'zt_only',
+      sources: cand.sources,
       lockedCodes: [...memberNameByCode.keys()],
       membersCount: memberNameByCode.size,
     };

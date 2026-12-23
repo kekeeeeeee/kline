@@ -91,6 +91,35 @@ it('开盘啦单股主归属直接锁定启动涨停股，重跑保留归因且�
   expect(next.trackedThemes[0].attributionSource).toBe('kpl_his');
 });
 
+it('开盘啦原因标签无主板块时仍独立启动并冻结命中股', async () => {
+  const tagged = primary.map((stock, index) => ({ ...stock, plateName: '', reasonTags: index < 9 ? ['华为昇腾', '国产替代/量子科技'] : ['华为昇腾'] }));
+  vi.mocked(market.fetchKaipanlaHisDaBanList).mockResolvedValue({ ok: true, items: tagged });
+  const report = await run();
+  expect(report.trackedThemes.map((item) => item.themeName)).toContain('量子科技');
+  expect(report.trackedThemes.find((item) => item.themeName === '华为昇腾')).toMatchObject({
+    membersCount: 10, memberSource: 'zt_only', attributionSources: ['kpl_reason'],
+  });
+  expect(report.trackedThemes.find((item) => item.themeName === '国产替代')).toMatchObject({ membersCount: 9, memberSource: 'zt_only' });
+  expect(report.trackedThemes.find((item) => item.themeName === '量子科技')).toMatchObject({ membersCount: 9, memberSource: 'zt_only' });
+  expect(report.markdown).toContain('启动日命中涨停股');
+});
+
+it('最新日同名原因标签与 F10 概念合并来源且成员仍是命中涨停股', async () => {
+  vi.mocked(market.fetchTencentKline).mockResolvedValue({
+    bars: ['2026-12-18', '2026-12-21'].map((date) => ({ date, close: 10 })), invalidRows: 0,
+  } as Awaited<ReturnType<typeof market.fetchTencentKline>>);
+  vi.mocked(market.fetchKaipanlaHisDaBanList).mockResolvedValue({
+    ok: true, items: primary.map((stock) => ({ ...stock, reasonTags: ['华为昇腾'] })),
+  });
+  const map = Object.fromEntries(stocks.map((stock) => [stock.code.slice(0, 6), ['华为昇腾']]));
+  vi.mocked(market.fetchCoreThemeSnapshot).mockResolvedValue({ map, coveredStocks: 10, truncated: false, pagesFetched: 1 });
+  vi.mocked(market.fetchThemeMemberCounts).mockResolvedValue({ 华为昇腾: 30 });
+  const report = await run();
+  expect(report.trackedThemes.find((item) => item.themeName === '华为昇腾')).toMatchObject({
+    membersCount: 10, memberSource: 'zt_only', attributionSources: ['kpl_reason', 'em_f10'],
+  });
+});
+
 it('旧周期按启动日主归属收紧，保留原基准及历史统计并跨日锁定', async () => {
   const first = await run();
   const id = first.trackedThemes[0].cycleId;
@@ -280,5 +309,5 @@ it('开盘啦部分覆盖时不把缺失个股改由东财 F10 归组', async ()
   vi.mocked(market.fetchKaipanlaHisDaBanList).mockResolvedValue({ ok: true, items: primary.slice(0, 8) });
   vi.mocked(market.fetchKaipanlaZhiShuRanking).mockResolvedValue([]);
   expect((await run()).trackedThemes).toHaveLength(0);
-  expect(market.fetchCoreThemeSnapshot).not.toHaveBeenCalled();
+  expect(market.fetchCoreThemeSnapshot).toHaveBeenCalledTimes(1);
 });
