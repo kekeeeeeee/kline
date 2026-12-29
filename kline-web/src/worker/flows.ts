@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import * as market from '../shared/market.ts';
 import * as flow from '../shared/flows.ts';
-import { fetchJson, withCache, type MarketBindings } from './market.ts';
+import { fetchJson, safeErrorText, withCache, type MarketBindings } from './market.ts';
 
 const headers = { Referer: 'https://quote.eastmoney.com/', Origin: 'https://quote.eastmoney.com' };
 const center = 'datacenter-web.eastmoney.com';
@@ -42,14 +42,15 @@ function report(reportName: string, date: string, digits?: string) {
 }
 
 function load<T>(env: MarketBindings, source: string, key: string, seconds: number,
-  task: () => Promise<{ data: T; asOf: string | null; errors: string[] }>, stale = seconds) {
+  task: () => Promise<{ data: T; asOf: string | null; errors: string[] }>, stale = seconds,
+  failureMessage = '上游不可用或字段校验未通过，不能据此判定无记录') {
   return withCache<T>(env, key, seconds, async () => {
     try {
       const { data, asOf, errors } = await task();
       return { data, meta: { source, asOf, fetchedAt: market.nowIso(), errors,
         status: data === null || (Array.isArray(data) && data.length === 0) ? 'unavailable' : errors.length ? 'partial' : 'ok' } };
-    } catch {
-      return { data: null, meta: { source, asOf: null, fetchedAt: market.nowIso(), status: 'unavailable', errors: ['上游不可用或字段校验未通过，不能据此判定无记录'] } };
+    } catch (error) {
+      return { data: null, meta: { source, asOf: null, fetchedAt: market.nowIso(), status: 'unavailable', errors: [safeErrorText(error, failureMessage)] } };
     }
   }, stale);
 }
@@ -118,7 +119,7 @@ export function loadBoards(env: MarketBindings, category: keyof typeof flow.cate
     const errors = !result.complete || rows.length !== data.length ? ['板块分页截断或排名变动，未取得完整排名'] : [];
     if (data.some(row => row.main === null)) errors.push('部分板块主力净额缺失');
     return { data, asOf: null, errors };
-  }, 1800);
+  }, 1800, '板块响应结构或字段校验未通过');
 }
 
 const invalid = { error: '请检查日期、股票代码、板块或周期', code: 'INVALID_INPUT' };

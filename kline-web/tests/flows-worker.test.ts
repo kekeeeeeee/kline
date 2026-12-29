@@ -23,3 +23,24 @@ it('分页 totals 变化返回 partial，资金保留负数与明确空值', asy
   expect((await loadBoards({} as MarketBindings, 'industry', 'today')).meta.status).toBe('partial');
   expect((await loadStockFlow({} as MarketBindings, { code: '600519.SH', code6: '600519', symbol: 'sh600519', exchange: 'SH' }, 'minute')).meta.status).toBe('partial');
 });
+it('板块资金请求失败时说明安全的连接原因', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('隐藏的网络内部细节'); }));
+  const result = await loadBoards({} as MarketBindings, 'industry', 'today');
+  expect(result.data).toBeNull();
+  expect(result.meta.status).toBe('unavailable');
+  expect(result.meta.errors).toEqual(['无法连接上游 push2.eastmoney.com']);
+  expect(JSON.stringify(result)).not.toContain('隐藏的网络内部细节');
+});
+it('板块资金响应结构校验失败时明确标示校验问题', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ rc: 0, data: { total: 1, diff: null } })));
+  const result = await loadBoards({} as MarketBindings, 'industry', 'today');
+  expect(result.data).toBeNull();
+  expect(result.meta.status).toBe('unavailable');
+  expect(result.meta.errors).toEqual(['板块响应结构或字段校验未通过']);
+});
+it('板块资金非成功 HTTP 状态保留状态码', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 403 })));
+  const result = await loadBoards({} as MarketBindings, 'industry', 'today');
+  expect(result.data).toBeNull();
+  expect(result.meta.errors).toEqual(['上游 push2.eastmoney.com 返回 HTTP 403']);
+});
