@@ -44,3 +44,21 @@ it('板块资金非成功 HTTP 状态保留状态码', async () => {
   expect(result.data).toBeNull();
   expect(result.meta.errors).toEqual(['上游 push2.eastmoney.com 返回 HTTP 403']);
 });
+it('板块资金无效 JSON 明确提示上游格式异常', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => new Response('{')));
+  const result = await loadBoards({} as MarketBindings, 'industry', 'today');
+  expect(result.data).toBeNull();
+  expect(result.meta.errors).toEqual(['上游 push2.eastmoney.com 返回的不是有效 JSON']);
+});
+it('板块资金完整分页返回全部数据并标记正常', async () => {
+  vi.stubGlobal('fetch', vi.fn(async input => {
+    const page = Number(new URL(String(input)).searchParams.get('pn'));
+    const count = page === 1 ? 100 : page === 2 ? 50 : 0;
+    const diff = Array.from({ length: count }, (_, index) => ({ f12: 'BK' + page + index, f14: '行业' + page + index, f62: index, f184: 1, f3: 2, f204: '领涨股' }));
+    return Response.json({ rc: 0, data: { total: 150, diff } });
+  }));
+  const result = await loadBoards({} as MarketBindings, 'industry', 'today');
+  expect(result.data).toHaveLength(150);
+  expect(result.meta.status).toBe('ok');
+  expect(result.meta.errors).toEqual([]);
+});
