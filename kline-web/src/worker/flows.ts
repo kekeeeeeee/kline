@@ -1,11 +1,12 @@
 import { Hono } from 'hono';
 import * as market from '../shared/market.ts';
 import * as flow from '../shared/flows.ts';
-import { fetchJson, safeErrorText, withCache, type MarketBindings } from './market.ts';
+import { fetchJson, mapLimit, safeErrorText, TransientUpstreamError, withCache, type MarketBindings } from './market.ts';
 
 const headers = { Referer: 'https://quote.eastmoney.com/', Origin: 'https://quote.eastmoney.com' };
 const center = 'datacenter-web.eastmoney.com';
 const push = 'push2.eastmoney.com';
+const batchSource = push + '/api/qt/ulist.np/get';
 export const flowRoutes = new Hono<{ Bindings: MarketBindings }>();
 
 async function query(host: string, path: string, params: Record<string, string>) {
@@ -41,22 +42,29 @@ function report(reportName: string, date: string, digits?: string) {
   });
 }
 
-function load<T>(env: MarketBindings, source: string, key: string, seconds: number,
-  task: () => Promise<{ data: T; asOf: string | null; errors: string[] }>, stale = seconds,
+function load<T>(env: MarketBindings, sources: readonly string[], key: string, seconds: number,
+  task: (host: string) => Promise<{ data: T; asOf: string | null; errors: string[] }>, stale = seconds,
   failureMessage = '上游不可用或字段校验未通过，不能据此判定无记录') {
   return withCache<T>(env, key, seconds, async () => {
-    try {
-      const { data, asOf, errors } = await task();
-      return { data, meta: { source, asOf, fetchedAt: market.nowIso(), errors,
-        status: data === null || (Array.isArray(data) && data.length === 0) ? 'unavailable' : errors.length ? 'partial' : 'ok' } };
-    } catch (error) {
-      return { data: null, meta: { source, asOf: null, fetchedAt: market.nowIso(), status: 'unavailable', errors: [safeErrorText(error, failureMessage)] } };
+    const failures: string[] = [];
+    for (const source of sources) {
+      try {
+        // 换节点时重启整个分页任务，避免混用不同时间的排名。
+        const { data, asOf, errors } = await task(source);
+        return { data, meta: { source, asOf, fetchedAt: market.nowIso(), errors,
+          status: data === null || (Array.isArray(data) && data.length === 0) ? 'unavailable' : errors.length ? 'partial' : 'ok' } };
+      } catch (error) {
+        failures.push(safeErrorText(error, failureMessage));
+        if (!(error instanceof TransientUpstreamError)) break;
+      }
     }
+    return { data: null, meta: { source: sources.slice(0, failures.length).join('+'), asOf: null,
+      fetchedAt: market.nowIso(), status: 'unavailable', errors: failures } };
   }, stale);
 }
 
 export function loadBills(env: MarketBindings, date: string) {
-  return load(env, center, 'lhb:' + date, 300, async () => {
+  return load(env, [center], 'lhb:' + date, 300, async () => {
     const { rows, complete } = await report('RPT_DAILYBILLBOARD_DETAILSNEW', date);
     const data = flow.bills(rows, date);
     const errors = !complete ? ['龙虎榜分页不完整'] : !data.length ? ['尚无可核验的披露记录'] : [];
@@ -66,7 +74,7 @@ export function loadBills(env: MarketBindings, date: string) {
 }
 
 export function loadSeats(env: MarketBindings, date: string, ref: market.SecurityRef) {
-  return load(env, center, 'seats:' + date + ':' + ref.code, 300, async () => {
+  return load(env, [center], 'seats:' + date + ':' + ref.code, 300, async () => {
     const querySeats = (side: string) => pages(async page => {
       const url = new URL('https://' + center + '/api/data/v1/get');
       url.search = new URLSearchParams({ reportName: 'RPT_BILLBOARD_DAILYDETAILS' + side, columns: 'ALL',
@@ -89,7 +97,7 @@ export function loadSeats(env: MarketBindings, date: string, ref: market.Securit
 export function loadStockFlow(env: MarketBindings, ref: market.SecurityRef, period: 'minute' | 'day') {
   const daily = period === 'day';
   const host = daily ? 'push2his.eastmoney.com' : push;
-  return load(env, host, 'stockflow:' + ref.code + ':' + period, daily ? 300 : 60, async () => {
+  return load(env, [host], 'stockflow:' + ref.code + ':' + period, daily ? 300 : 60, async () => {
     const fields = 'f51,f52,f53,f54,f55,f56,f57';
     const payload = await query(host, '/api/qt/stock/fflow/' + (daily ? 'daykline' : 'kline') + '/get', {
       secid: (ref.exchange === 'SH' ? '1.' : '0.') + ref.code6, fields1: 'f1,f2,f3,f7',
@@ -104,19 +112,42 @@ export function loadStockFlow(env: MarketBindings, ref: market.SecurityRef, peri
   });
 }
 
+/** 东财列表网关异常时按已核对的板块代码段取行情。每批 200 个候选代码，归属以返回的市场和板块类型为准。 */
+async function boardBatches(category: keyof typeof flow.categories, fields: string) {
+  const { type, starts } = {
+    industry: { type: 2, starts: [400, 600, 800, 1000, 1200, 1400, 1600] },
+    concept: { type: 3, starts: [400, 600, 800, 1000, 1200, 1400, 1600] },
+    region: { type: 1, starts: [0] },
+  }[category];
+  const batches = await mapLimit(starts, 3, async start => {
+    const codes = new Set(Array.from({ length: 200 }, (_, i) => 'BK' + String(start + i).padStart(4, '0')));
+    const secids = [...codes].map(code => '90.' + code).join(',');
+    const payload = await query(push, '/api/qt/ulist.np/get', { secids, np: '1', fltt: '2', invt: '2', fields: fields + ',f13,f139' });
+    if (!market.isRecord(payload) || payload.rc !== 0 || !market.isRecord(payload.data)) throw new Error('板块批量响应异常');
+    const { diff, total } = payload.data;
+    if (!Array.isArray(diff) || !diff.every(market.isRecord) || diff.length !== total) throw new Error('板块批量记录异常');
+    return diff.filter(row => row.f13 === 90 && row.f139 === type && typeof row.f12 === 'string' && codes.has(row.f12));
+  });
+  return batches.flat();
+}
+
 export function loadBoards(env: MarketBindings, category: keyof typeof flow.categories, period: keyof typeof flow.periods) {
-  return load(env, push, 'boards:' + category + ':' + period, 900, async () => {
+  return load(env, [push, '79.push2.eastmoney.com', batchSource], 'boards:' + category + ':' + period, 900, async host => {
     const fields = flow.periods[period];
-    const result = await pages(async page => {
-      const payload = await query(push, '/api/qt/clist/get', { pn: String(page), pz: '100', po: '1', np: '1', fltt: '2', invt: '2',
-        fid: fields[0], fs: flow.categories[category], fields: ['f12', 'f14', ...fields, 'f66', 'f72', 'f78', 'f84'].filter(Boolean).join(',') });
+    const selected = ['f12', 'f14', ...fields, 'f66', 'f72', 'f78', 'f84'].filter(Boolean).join(',');
+    const batch = host === batchSource;
+    const result = batch ? { rows: await boardBatches(category, selected), complete: false } : await pages(async page => {
+      const payload = await query(host, '/api/qt/clist/get', { pn: String(page), pz: '100', po: '1', np: '1', fltt: '2', invt: '2',
+        fid: fields[0], fs: flow.categories[category], fields: selected });
       if (!market.isRecord(payload) || payload.rc !== 0 || !market.isRecord(payload.data)) throw new Error('板块不可用');
       return { rows: payload.data.diff, total: payload.data.total };
     });
     const rows = flow.boardRows(result.rows, period);
     const data = [...new Map(rows.map(row => [row.code, row])).values()];
     if (!data.length) throw new Error('没有板块');
-    const errors = !result.complete || rows.length !== data.length ? ['板块分页截断或排名变动，未取得完整排名'] : [];
+    const errors: string[] = [];
+    if (batch) errors.push('东财列表暂不可用，按代码查询，可能缺少新增板块');
+    else if (!result.complete || rows.length !== data.length) errors.push('板块分页截断或排名变动，未取得完整排名');
     if (data.some(row => row.main === null)) errors.push('部分板块主力净额缺失');
     return { data, asOf: null, errors };
   }, 1800, '板块响应结构或字段校验未通过');

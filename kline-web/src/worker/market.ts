@@ -34,6 +34,7 @@ const ALLOWED_HOSTS = new Set([
   'proxy.finance.qq.com',
   'push2ex.eastmoney.com',
   'push2.eastmoney.com',
+  '79.push2.eastmoney.com',
   'push2his.eastmoney.com',
   'datacenter-web.eastmoney.com',
   'datacenter.eastmoney.com',
@@ -74,6 +75,9 @@ class UpstreamError extends Error {
     this.name = 'UpstreamError';
   }
 }
+
+/** 连接中断、超时或网关短暂失败时，允许幂等查询切换节点。 */
+export class TransientUpstreamError extends UpstreamError {}
 
 class BadRequestError extends Error {
   constructor(message: string) {
@@ -163,7 +167,9 @@ async function fetchBytes(url: URL, options: FetchOptions = {}): Promise<ArrayBu
     });
     if (res.status !== 200) {
       try { await res.body?.cancel(); } catch { /* ignore */ }
-      throw new UpstreamError(`上游 ${url.hostname} 返回 HTTP ${res.status}`);
+      const message = `上游 ${url.hostname} 返回 HTTP ${res.status}`;
+      if ([502, 503, 504].includes(res.status)) throw new TransientUpstreamError(message);
+      throw new UpstreamError(message);
     }
     const declared = Number(res.headers.get('content-length') ?? '');
     if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
@@ -175,8 +181,8 @@ async function fetchBytes(url: URL, options: FetchOptions = {}): Promise<ArrayBu
     return buf;
   } catch (err) {
     if (err instanceof UpstreamError) throw err;
-    if (controller.signal.aborted) throw new UpstreamError(`上游 ${url.hostname} 请求超时（${Math.round(timeoutMs / 1000)}s）`);
-    throw new UpstreamError(`无法连接上游 ${url.hostname}`);
+    if (controller.signal.aborted) throw new TransientUpstreamError(`上游 ${url.hostname} 请求超时（${Math.round(timeoutMs / 1000)}s）`);
+    throw new TransientUpstreamError(`无法连接上游 ${url.hostname}`);
   } finally {
     clearTimeout(timer);
   }
